@@ -199,7 +199,7 @@ export default function Dashboard({ user }) {
     experience: ['exp_1_title', 'exp_1_meta', 'exp_1_desc', 'exp_2_title', 'exp_2_meta', 'exp_2_desc', 'exp_3_title', 'exp_3_meta', 'exp_3_desc'],
     education: ['edu_1_title', 'edu_1_meta', 'edu_1_desc', 'edu_2_title', 'edu_2_meta', 'edu_2_desc'],
     tools: ['tools_list'],
-    contact: ['contact_email', 'contact_phone']
+    contact: ['contact_email', 'contact_phone', 'contact_linkedin', 'contact_instagram', 'contact_whatsapp']
   }
 
   const pageContentMeta = {
@@ -208,7 +208,7 @@ export default function Dashboard({ user }) {
     experience: { title: 'Experience', note: 'Fill these fields; if empty, existing site text stays.' },
     education: { title: 'Education', note: 'Fill these fields; if empty, existing site text stays.' },
     tools: { title: 'Tech Stack / Tools', note: 'Comma-separated list, e.g. ChatGPT, Claude, Canva' },
-    contact: { title: 'Contact', note: 'Email and phone shown in Contact section.' }
+    contact: { title: 'Contact', note: 'Email, phone and social links shown in Contact section.' }
   }
 
   const toggleSidebar = () => {
@@ -429,7 +429,10 @@ function PageContentEditor({ tab, notify, keys, meta }) {
     edu_2_desc: 'Education 2 - Description',
     tools_list: 'Tools (comma separated)',
     contact_email: 'Contact Email',
-    contact_phone: 'Contact Phone'
+    contact_phone: 'Contact Phone',
+    contact_linkedin: 'LinkedIn URL',
+    contact_instagram: 'Instagram URL',
+    contact_whatsapp: 'WhatsApp Number (e.g. 918950985074)'
   }[key] || key)
 
   return (

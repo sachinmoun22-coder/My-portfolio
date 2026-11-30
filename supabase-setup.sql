@@ -105,6 +105,9 @@ insert into site_content (key, value) values
   ('about_body','Digital marketer specializing in AI-powered marketing systems.'),
   ('contact_email','sachinmoun5310@gmail.com'),
   ('contact_phone','+91 89509 85074'),
+  ('contact_linkedin','https://www.linkedin.com/in/sachin-moun-825304440'),
+  ('contact_instagram','https://www.instagram.com/sachin.jaat5310'),
+  ('contact_whatsapp','918950985074'),
   ('footer_text','© 2026 Sachin · Digital Marketing with AI')
 on conflict (key) do nothing;
 
