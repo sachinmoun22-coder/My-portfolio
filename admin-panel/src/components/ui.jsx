@@ -111,8 +111,13 @@ export function Spinner({ label = 'Loading...' }) {
   return <div className="spinner"><Loader2 className="icon-18"/><span>{label}</span></div>
 }
 
-export function Field({ label, children }) {
-  return <label className="field"><span>{label}</span>{children}</label>
+export function Field({ label, children, htmlFor }) {
+  return (
+    <label className="form-field" htmlFor={htmlFor}>
+      <span className="form-label">{label}</span>
+      {children}
+    </label>
+  )
 }
 
-export const inputClass = 'form-control'
+export const inputClass = 'form-input'

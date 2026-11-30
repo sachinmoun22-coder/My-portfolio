@@ -156,21 +156,19 @@ export default function Projects({ notify, onChange }) {
         </div>
       )}
       {open && <Modal title={edit ? 'Edit project' : 'Add project'} onClose={() => setOpen(false)}>
-        <form onSubmit={save} className="form-grid">
-          <Field label="Title"><input value={form.title} onChange={e => set('title', e.target.value)} placeholder="Project title" className={inputClass} required/></Field>
-          <Field label="Description"><textarea value={form.description} onChange={e => set('description', e.target.value)} rows="3" placeholder="What did you build?" className={inputClass}/></Field>
-          <div className="form-row">
-            <Field label="Tech stack"><input value={form.tech_stack} onChange={e => set('tech_stack', e.target.value)} placeholder="React, Firebase, Node.js" className={inputClass}/></Field>
-            <Field label="Category"><input value={form.category} onChange={e => set('category', e.target.value)} placeholder="Web app" className={inputClass}/></Field>
-          </div>
-          <Field label="Live URL"><input value={form.link} onChange={e => set('link', e.target.value)} placeholder="https://..." className={inputClass}/></Field>
-          <div className="form-row">
-            <Field label="Status"><select value={form.status} onChange={e => set('status', e.target.value)} className={inputClass}><option>Published</option><option>Draft</option></select></Field>
-            <Field label="Sort order"><input type="number" value={form.sort_order} onChange={e => set('sort_order', e.target.value)} className={inputClass}/></Field>
-          </div>
-          <Field label="Image"><input type="file" accept="image/*" onChange={e => setFile(e.target.files?.[0] || null)} className={inputClass}/></Field>
-          {form.image_url && !file && <img src={form.image_url} alt="Current project" className="thumb"/>}
-          <div className="form-actions">
+        <form onSubmit={save}>
+          <FormGrid>
+            <Field label="Title" htmlFor="p-title"><Input id="p-title" value={form.title} onChange={e => set('title', e.target.value)} placeholder="Project title" required/></Field>
+            <Field label="Category" htmlFor="p-cat"><Input id="p-cat" value={form.category} onChange={e => set('category', e.target.value)} placeholder="Web app"/></Field>
+            <Field label="Tech stack" htmlFor="p-tech"><Input id="p-tech" value={form.tech_stack} onChange={e => set('tech_stack', e.target.value)} placeholder="React, Firebase, Node.js"/></Field>
+            <Field label="Sort order" htmlFor="p-sort"><Input id="p-sort" type="number" value={form.sort_order} onChange={e => set('sort_order', e.target.value)}/></Field>
+            <Field label="Live URL" htmlFor="p-link" span2><Input id="p-link" value={form.link} onChange={e => set('link', e.target.value)} placeholder="https://..."/></Field>
+            <Field label="Description" htmlFor="p-desc" span2><Textarea id="p-desc" value={form.description} onChange={e => set('description', e.target.value)} rows={3} placeholder="What did you build?"/></Field>
+            <Field label="Status" htmlFor="p-status"><Select id="p-status" value={form.status} onChange={e => set('status', e.target.value)}><option>Published</option><option>Draft</option></Select></Field>
+            <Field label="Image" htmlFor="p-img"><input id="p-img" type="file" accept="image/*" onChange={e => setFile(e.target.files?.[0] || null)} className="form-input"/></Field>
+          </FormGrid>
+          {form.image_url && !file && <img src={form.image_url} alt="Current project" className="thumb" style={{marginTop:12}}/>}
+          <div className="form-actions" style={{marginTop:20}}>
             <button type="button" onClick={() => setOpen(false)} className="button secondary">Cancel</button>
             <button type="submit" disabled={busy} className="button primary">{busy ? 'Saving...' : edit ? 'Update' : 'Save'}</button>
           </div>

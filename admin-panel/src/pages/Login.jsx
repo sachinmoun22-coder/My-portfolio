@@ -26,14 +26,14 @@ export default function Login(){
         <h1 className="auth-title">Sachin Moun</h1>
         <p className="auth-subtitle">Sign in to manage your portfolio content.</p>
         <div className="auth-form">
-          <label className="auth-field">
-            <span>Email</span>
-            <div className="auth-input-wrap"><Icon name="mail" className="icon-18"/><input className="auth-input" type="email" placeholder="you@example.com" value={email} onChange={e=>setEmail(e.target.value)}/></div>
-          </label>
-          <label className="auth-field">
-            <span>Password</span>
-            <div className="auth-input-wrap"><Icon name="lock" className="icon-18"/><input className="auth-input" type="password" placeholder="Enter your password" value={pass} onChange={e=>setPass(e.target.value)}/></div>
-          </label>
+          <div className="auth-field">
+            <label htmlFor="login-email">Email</label>
+            <div className="auth-input-wrap"><Icon name="mail" className="icon-18"/><input id="login-email" className="auth-input" type="email" placeholder="you@example.com" value={email} onChange={e=>setEmail(e.target.value)}/></div>
+          </div>
+          <div className="auth-field">
+            <label htmlFor="login-pass">Password</label>
+            <div className="auth-input-wrap"><Icon name="lock" className="icon-18"/><input id="login-pass" className="auth-input" type="password" placeholder="Enter your password" value={pass} onChange={e=>setPass(e.target.value)}/></div>
+          </div>
           {err && <p className="auth-error"><AlertCircle className="icon-18"/>{err}</p>}
           <button className="auth-button" type="submit"><Icon name="login" className="icon-18"/>Login</button>
         </div>
