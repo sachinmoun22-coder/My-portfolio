@@ -7,21 +7,27 @@ import Messages from './Messages'
 import Projects from './Projects'
 import Services from './Services'
 import Settings from './Settings'
-import { EmptyState, ErrorBanner, Icon, Spinner, Toasts } from '../components/ui'
+import { EmptyState, ErrorBanner, Field, Icon, Spinner, Toasts, inputClass } from '../components/ui'
 
 const tabs = [
   { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
-  { id: 'projects', label: 'Projects', icon: 'projects' },
+  { id: 'hero', label: 'Hero', icon: 'projects' },
+  { id: 'about', label: 'About & FAQ', icon: 'services' },
   { id: 'services', label: 'Services', icon: 'services' },
+  { id: 'projects', label: 'Projects', icon: 'projects' },
+  { id: 'experience', label: 'Experience', icon: 'services' },
+  { id: 'education', label: 'Education', icon: 'services' },
+  { id: 'tools', label: 'Tech Stack', icon: 'services' },
+  { id: 'contact', label: 'Contact', icon: 'messages' },
   { id: 'messages', label: 'Messages', icon: 'messages' },
   { id: 'settings', label: 'Settings', icon: 'settings' }
 ]
 
 const navSections = [
   { label: 'MAIN', items: [tabs[0]] },
-  { label: 'CONTENT', items: [tabs[1], tabs[2]] },
-  { label: 'INBOX', items: [tabs[3]] },
-  { label: 'SITE', items: [tabs[4]] }
+  { label: 'PAGES', items: [tabs[1], tabs[2], tabs[3], tabs[4], tabs[5], tabs[6], tabs[7], tabs[8]] },
+  { label: 'INBOX', items: [tabs[9]] },
+  { label: 'SITE', items: [tabs[10]] }
 ]
 
 const chartColors = ['#22b8f0', '#10c18b', '#a78bdb', '#ff9472', '#f59e0b', '#64748b']
@@ -187,6 +193,24 @@ export default function Dashboard({ user }) {
     }
   }
 
+  const pageContentKeys = {
+    hero: ['hero_name', 'hero_title', 'hero_sub'],
+    about: ['about_title', 'about_body'],
+    experience: ['exp_1_title', 'exp_1_meta', 'exp_1_desc', 'exp_2_title', 'exp_2_meta', 'exp_2_desc', 'exp_3_title', 'exp_3_meta', 'exp_3_desc'],
+    education: ['edu_1_title', 'edu_1_meta', 'edu_1_desc', 'edu_2_title', 'edu_2_meta', 'edu_2_desc'],
+    tools: ['tools_list'],
+    contact: ['contact_email', 'contact_phone']
+  }
+
+  const pageContentMeta = {
+    hero: { title: 'Hero Section', note: 'Shown on top of your portfolio homepage.' },
+    about: { title: 'About Section', note: 'Main about text. Use blank lines to split paragraphs.' },
+    experience: { title: 'Experience', note: 'Fill these fields; if empty, existing site text stays.' },
+    education: { title: 'Education', note: 'Fill these fields; if empty, existing site text stays.' },
+    tools: { title: 'Tech Stack / Tools', note: 'Comma-separated list, e.g. ChatGPT, Claude, Canva' },
+    contact: { title: 'Contact', note: 'Email and phone shown in Contact section.' }
+  }
+
   const toggleSidebar = () => {
     if (window.innerWidth < 1024) setMenuOpen(true)
     else setCollapsed(current => !current)
@@ -324,10 +348,112 @@ export default function Dashboard({ user }) {
           {tab === 'projects' && <Projects notify={notify} onChange={load}/>}
           {tab === 'services' && <Services notify={notify} onChange={load}/>}
           {tab === 'messages' && <Messages notify={notify} onChange={load}/>}
+          {tab === 'hero' && <PageContentEditor tab={tab} notify={notify} keys={pageContentKeys.hero} meta={pageContentMeta.hero}/>}
+          {tab === 'about' && <PageContentEditor tab={tab} notify={notify} keys={pageContentKeys.about} meta={pageContentMeta.about}/>}
+          {tab === 'experience' && <PageContentEditor tab={tab} notify={notify} keys={pageContentKeys.experience} meta={pageContentMeta.experience}/>}
+          {tab === 'education' && <PageContentEditor tab={tab} notify={notify} keys={pageContentKeys.education} meta={pageContentMeta.education}/>}
+          {tab === 'tools' && <PageContentEditor tab={tab} notify={notify} keys={pageContentKeys.tools} meta={pageContentMeta.tools}/>}
+          {tab === 'contact' && <PageContentEditor tab={tab} notify={notify} keys={pageContentKeys.contact} meta={pageContentMeta.contact}/>}
           {tab === 'settings' && <Settings user={user} notify={notify}/>}
         </main>
       </div>
       <Toasts items={toasts}/>
+    </div>
+  )
+}
+
+function PageContentEditor({ tab, notify, keys, meta }) {
+  const [content, setContent] = useState({})
+  const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const load = async () => {
+    setLoading(true)
+    try {
+      const { data, error } = await supabase.from('site_content').select('key,value')
+      if (error) throw error
+      const map = Object.fromEntries((data || []).map(row => [row.key, row.value || '']))
+      setContent(map)
+      setError('')
+    } catch (err) {
+      console.error('Page content load failed:', err)
+      setError(err.message || 'Could not load content.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { load() }, [tab])
+
+  const setVal = (key, value) => setContent(current => ({ ...current, [key]: value }))
+
+  const save = async e => {
+    e.preventDefault()
+    setBusy(true)
+    try {
+      const payload = keys.map(key => ({ key, value: content[key] || '' }))
+      const { error } = await supabase.from('site_content').upsert(payload)
+      if (error) throw error
+      notify('Saved')
+      setError('')
+    } catch (err) {
+      console.error('Page content save failed:', err)
+      notify(err.message || 'Could not save', 'error')
+      setError(err.message || 'Could not save')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const labelFor = key => ({
+    hero_name: 'Name',
+    hero_title: 'Title / Tagline',
+    hero_sub: 'Subtitle / Description',
+    about_title: 'About Heading',
+    about_body: 'About Text (use blank line for new paragraph)',
+    exp_1_title: 'Experience 1 - Title',
+    exp_1_meta: 'Experience 1 - Year/Meta',
+    exp_1_desc: 'Experience 1 - Description',
+    exp_2_title: 'Experience 2 - Title',
+    exp_2_meta: 'Experience 2 - Year/Meta',
+    exp_2_desc: 'Experience 2 - Description',
+    exp_3_title: 'Experience 3 - Title',
+    exp_3_meta: 'Experience 3 - Year/Meta',
+    exp_3_desc: 'Experience 3 - Description',
+    edu_1_title: 'Education 1 - Title',
+    edu_1_meta: 'Education 1 - Year/Meta',
+    edu_1_desc: 'Education 1 - Description',
+    edu_2_title: 'Education 2 - Title',
+    edu_2_meta: 'Education 2 - Year/Meta',
+    edu_2_desc: 'Education 2 - Description',
+    tools_list: 'Tools (comma separated)',
+    contact_email: 'Contact Email',
+    contact_phone: 'Contact Phone'
+  }[key] || key)
+
+  return (
+    <div>
+      <div className="page-header">
+        <div className="page-heading"><p className="eyebrow">Page</p><h2>{meta?.title || tab}</h2><p>{meta?.note || 'Edit this section content.'}</p></div>
+      </div>
+      <ErrorBanner message={error}/>
+      {loading ? <Spinner label="Loading..."/> : (
+        <form onSubmit={save} className="card settings-card" style={{ maxWidth: 720 }}>
+          <div className="form-grid">
+            {keys.map(key => (
+              <Field key={key} label={labelFor(key)}>
+                {key.includes('body') || key.includes('desc') || key.includes('sub') ? (
+                  <textarea value={content[key] || ''} onChange={e => setVal(key, e.target.value)} rows="4" className={inputClass}/>
+                ) : (
+                  <input value={content[key] || ''} onChange={e => setVal(key, e.target.value)} className={inputClass}/>
+                )}
+              </Field>
+            ))}
+          </div>
+          <div><button disabled={busy} className="button primary">{busy ? 'Saving...' : 'Save'}</button></div>
+        </form>
+      )}
     </div>
   )
 }
