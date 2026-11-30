@@ -1,4 +1,3 @@
 User-agent: *
 Allow: /
-
-Sitemap: https://YOUR-DOMAIN.com/sitemap.xml
+Sitemap: https://my-portfolio-sachin-portfolio.vercel.app/sitemap.xml
