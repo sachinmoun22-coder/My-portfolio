@@ -1,5 +1,7 @@
 {
   "rewrites": [
+    { "source": "/admin", "destination": "https://sachin-moun-portfolio.vercel.app/admin" },
+    { "source": "/admin/:path*", "destination": "https://sachin-moun-portfolio.vercel.app/admin/:path*" },
     { "source": "/blog", "destination": "/api/blog" },
     { "source": "/blog/:slug", "destination": "/api/post?slug=:slug" },
     { "source": "/sitemap.xml", "destination": "/api/sitemap" }

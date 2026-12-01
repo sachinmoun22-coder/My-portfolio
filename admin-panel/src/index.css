@@ -207,7 +207,7 @@ a { color: inherit; }
 .table tbody tr:hover { background: rgba(255,255,255,0.02); }
 .table-strong { color: var(--text); font-weight: 600; }
 .table-copy { color: #aeb9d1; font-size: 13px; }
-.table-actions { width: 1%; white-space: nowrap; }
+.table-actions { width: 1%; display: flex; align-items: center; justify-content: flex-end; gap: 6px; white-space: nowrap; }
 .table-action-row { display: flex; gap: 6px; justify-content: flex-end; }
 .project-cell { display: flex; align-items: center; gap: 12px; }
 .project-thumb { width: 44px; height: 44px; border-radius: 10px; object-fit: cover; background: rgba(255,255,255,0.04); flex: none; }
@@ -221,8 +221,9 @@ a { color: inherit; }
 .status-pill.warning { color: #fcd34d; background: rgba(245,158,11,0.15); }
 .status-pill.danger { color: #fca5a5; background: rgba(239,68,68,0.14); }
 
-.empty-state { padding: 36px 20px; text-align: center; color: var(--muted); }
-.empty-state svg { margin: 0 auto 14px; color: #6f7c95; }
+.empty-state { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 36px 20px; text-align: center; color: var(--muted); }
+.empty-state svg { flex: none; margin: 0; color: #6f7c95; }
+.empty-state span { line-height: 1.5; }
 .empty-state h3 { margin: 0 0 6px; color: var(--text); font-size: 18px; }
 .empty-state p { margin: 0; font-size: 13px; }
 .loading-box { padding: 32px 20px; color: var(--muted); text-align: center; }
@@ -231,7 +232,8 @@ a { color: inherit; }
 
 /* Forms/shared dark extras */
 .search-box { position: relative; display: flex; align-items: center; min-width: min(100%, 320px); }
-.search-box > svg { position: absolute; left: 12px; color: var(--muted); }
+.search-box > svg { position: absolute; left: 12px; color: var(--muted); pointer-events: none; }
+.search-box .form-input, .search-box .search-input { padding-left: 38px; padding-right: 12px; }
 .search-input { width: 100%; padding: 10px 12px 10px 38px; border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,0.03); color: var(--text); font-size: 13px; outline: none; }
 .search-input:focus { border-color: rgba(124,92,255,0.6); box-shadow: 0 0 0 3px rgba(124,92,255,0.12); }
 .filter-select, .input, .textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: rgba(255,255,255,0.03); color: var(--text); font-size: 13px; outline: none; }
