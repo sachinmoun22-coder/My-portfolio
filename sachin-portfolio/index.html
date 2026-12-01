@@ -387,7 +387,7 @@ img[data-src].loaded{opacity:1}
 
 <script src="config.js"></script>
 <script>
-var PF_LOADER=(function(){function load(src){return new Promise(function(ok,no){var s=document.createElement('script');s.src=src;s.async=true;s.onload=ok;s.onerror=no;document.head.appendChild(s)})}function defer(fn){function run(){if('requestIdleCallback' in window)requestIdleCallback(fn,{timeout:2500});else setTimeout(fn,1200)}if(document.readyState==='complete')run();else addEventListener('load',run,{once:true})}return{load:load,defer:defer}})();
+var PF_LOADER=(function(){function defer(fn){function run(){if('requestIdleCallback' in window)requestIdleCallback(fn,{timeout:2500});else setTimeout(fn,1200)}if(document.readyState==='complete')run();else addEventListener('load',run,{once:true})}return{defer:defer}})();
 var PF_API=(function(){var cfg=window.PF_CONFIG||{};function req(path,opt){if(!cfg.url||!cfg.key)return Promise.reject(new Error('Missing config'));opt=opt||{};var h={apikey:cfg.key,Authorization:'Bearer '+cfg.key};if(opt.body)h['Content-Type']='application/json';if(opt.prefer)h.Prefer=opt.prefer;return fetch(cfg.url+'/rest/v1/'+path,{method:opt.method||'GET',headers:h,body:opt.body?JSON.stringify(opt.body):undefined}).then(function(r){if(!r.ok)return r.text().then(function(t){throw new Error('API '+r.status+': '+t)});return r.status===204?null:r.json()})}return{get:function(p){return req(p)},post:function(p,b){return req(p,{method:'POST',body:b,prefer:'return=minimal'})}}})();
 </script>
 <script>
@@ -445,7 +445,7 @@ addEventListener('pointerdown',function(e){aim(e.clientX,e.clientY)});
 function tc(e){var t=e.touches[0];if(t)aim(t.clientX,t.clientY)}
 addEventListener('touchstart',tc,{passive:true});addEventListener('touchmove',tc,{passive:true});
 box.addEventListener('click',function(){wu=performance.now()/1000+2.6;hp=1});
-function startRobot(){PF_LOADER.load('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js').then(function(){
+function startRobot(){import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js').then(function(THREE){
 try{
 var R=new THREE.WebGLRenderer({antialias:false,alpha:true,powerPreference:'high-performance'});R.setPixelRatio(Math.min(devicePixelRatio,1.25));
 R.outputColorSpace=THREE.SRGBColorSpace;R.toneMapping=THREE.ACESFilmicToneMapping;R.toneMappingExposure=1.15;box.appendChild(R.domElement);
