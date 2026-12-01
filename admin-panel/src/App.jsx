@@ -21,6 +21,7 @@ export default function App(){
           <Route path="/admin/projects" element={admin(<Dashboard user={user}/>)}/>
           <Route path="/admin/services" element={admin(<Dashboard user={user}/>)}/>
           <Route path="/admin/messages" element={admin(<Dashboard user={user}/>)}/>
+          <Route path="/admin/blog/*" element={admin(<Dashboard user={user}/>)}/>
           <Route path="/admin/settings" element={admin(<Dashboard user={user}/>)}/>
           <Route path="/admin/hero" element={admin(<Dashboard user={user}/>)}/>
           <Route path="/admin/about" element={admin(<Dashboard user={user}/>)}/>

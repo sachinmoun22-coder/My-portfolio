@@ -1,0 +1,10 @@
+{
+  "name": "sachin-portfolio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sachin Moun portfolio with server-rendered blog",
+  "dependencies": {
+    "marked": "^18.4.0",
+    "sanitize-html": "^2.18.2"
+  }
+}

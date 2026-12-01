@@ -1,12 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { supabase } from '../supabase'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Bell, Search, Sparkles } from 'lucide-react'
 import { Area, AreaChart, ResponsiveContainer, Tooltip } from 'recharts'
+import Blog from './Blog'
 import Messages from './Messages'
 import Projects from './Projects'
 import Services from './Services'
 import Settings from './Settings'
+
+const BlogEditor = lazy(() => import('./BlogEditor'))
 import { EmptyState, ErrorBanner, Spinner, Toasts, Icon } from '../components/ui'
 import { FormCard, Field, Input, Textarea, FormGrid, StickyActions } from '../components/Form'
 
@@ -21,7 +24,8 @@ const tabs = [
   { id: 'tools', label: 'Tech Stack', icon: 'services' },
   { id: 'contact', label: 'Contact', icon: 'messages' },
   { id: 'messages', label: 'Messages', icon: 'messages' },
-  { id: 'settings', label: 'Settings', icon: 'settings' }
+  { id: 'settings', label: 'Settings', icon: 'settings' },
+  { id: 'blog', label: 'Posts', icon: 'newspaper' }
 ]
 
 const navSections = [
@@ -29,6 +33,7 @@ const navSections = [
   { label: 'CONTENT', items: [tabs[4], tabs[3]] },
   { label: 'PAGES', items: [tabs[1], tabs[2], tabs[5], tabs[6], tabs[7], tabs[8]] },
   { label: 'INBOX', items: [tabs[9]] },
+  { label: 'BLOG', items: [tabs[11]] },
   { label: 'SITE', items: [tabs[10]] }
 ]
 
@@ -123,12 +128,16 @@ export default function Dashboard({ user }) {
   const nav = useNavigate()
   const location = useLocation()
   const pathTab = () => {
-    const value = location.pathname.replace(/^\/admin\/?/, '')
+    const value = location.pathname.replace(/^\/admin\/?/, '').split('/')[0]
     return tabs.some(t => t.id === value) ? value : 'dashboard'
   }
   const tab = pathTab()
-  const [counts, setCounts] = useState({ messages: 0, unread: 0, week: 0, projects: 0, visible: 0, services: 0 })
+  const blogMatch = location.pathname.match(/^\/admin\/blog\/(new|[^/]+)\/?$/)
+  const isBlogEditor = !!blogMatch
+  const blogEditorId = blogMatch ? (blogMatch[1] === 'new' ? null : blogMatch[1]) : null
+  const [counts, setCounts] = useState({ messages: 0, unread: 0, week: 0, projects: 0, visible: 0, services: 0, blogs: 0, blogPublished: 0, blogDrafts: 0 })
   const [projectsList, setProjectsList] = useState([])
+  const [blogPosts, setBlogPosts] = useState([])
   const [monthly, setMonthly] = useState([])
   const [activity, setActivity] = useState([])
   const [loading, setLoading] = useState(true)
@@ -148,16 +157,18 @@ export default function Dashboard({ user }) {
   const load = async () => {
     setError('')
     try {
-      const [m, p, s] = await Promise.all([
+      const [m, p, s, b] = await Promise.all([
         supabase.from('messages').select('id,name,email,message,is_read,created_at').order('created_at', { ascending: false }),
         supabase.from('projects').select('id,title,category,visible,created_at,sort_order').order('created_at', { ascending: false }),
-        supabase.from('services').select('id')
+        supabase.from('services').select('id'),
+        supabase.from('blog_posts').select('id,title,slug,status,published_at,created_at,updated_at,reading_time').order('created_at', { ascending: false })
       ])
-      const failed = [m, p, s].find(result => result.error)
+      const failed = [m, p, s, b].find(result => result.error)
       if (failed) throw failed.error
       const messages = m.data || []
       const projects = p.data || []
       const services = s.data || []
+      const posts = b.data || []
       const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000
       const months = monthKeys()
       setCounts({
@@ -166,9 +177,13 @@ export default function Dashboard({ user }) {
         week: messages.filter(row => row.created_at && new Date(row.created_at).getTime() >= weekAgo).length,
         projects: projects.length,
         visible: projects.filter(row => row.visible !== false).length,
-        services: services.length
+        services: services.length,
+        blogs: posts.length,
+        blogPublished: posts.filter(row => row.status === 'published').length,
+        blogDrafts: posts.filter(row => row.status !== 'published').length
       })
       setProjectsList(projects.slice(0, 6))
+      setBlogPosts(posts.slice(0, 3))
       setMonthly(months.map(month => ({ ...month, messages: messages.filter(row => row.created_at && row.created_at.slice(0, 7) === month.key).length })))
       setActivity([
         ...messages.slice(0, 6).map(row => ({ id: `message-${row.id}`, icon: 'messages', title: `New message from ${row.name || 'Anonymous'}`, detail: row.email || 'Portfolio enquiry', date: row.created_at })),
@@ -177,8 +192,9 @@ export default function Dashboard({ user }) {
     } catch (err) {
       console.error('Dashboard load failed:', err)
       setError(err.message || 'Could not load dashboard data.')
-      setCounts({ messages: 0, unread: 0, week: 0, projects: 0, visible: 0, services: 0 })
+      setCounts({ messages: 0, unread: 0, week: 0, projects: 0, visible: 0, services: 0, blogs: 0, blogPublished: 0, blogDrafts: 0 })
       setProjectsList([])
+      setBlogPosts([])
       setMonthly([])
       setActivity([])
     } finally {
@@ -256,6 +272,12 @@ export default function Dashboard({ user }) {
 
         <main className="admin-content">
           <ErrorBanner message={error}/>
+          {isBlogEditor && (
+            <Suspense fallback={<Spinner label="Loading editor..."/>}>
+              <BlogEditor key={blogEditorId || 'new'} id={blogEditorId} notify={notify}/>
+            </Suspense>
+          )}
+          {!isBlogEditor && tab === 'blog' && <Blog notify={notify}/>}
           {tab === 'dashboard' && (
             <div className="dash-grid">
               <div className="dash-col-left">
@@ -302,7 +324,8 @@ export default function Dashboard({ user }) {
                   { label: 'Total Messages', value: counts.messages, sub: `${counts.week} this week`, spark: sparkMessages, color: '#7c5cff' },
                   { label: 'Unread', value: counts.unread, sub: 'Needs attention', spark: sparkMessages, color: '#ef4444' },
                   { label: 'Projects', value: counts.projects, sub: `${counts.visible} visible`, spark: [], color: '#22c55e' },
-                  { label: 'Services', value: counts.services, sub: 'Listed', spark: [], color: '#4f8cff' }
+                  { label: 'Services', value: counts.services, sub: 'Listed', spark: [], color: '#4f8cff' },
+                  { label: 'Blog Posts', value: counts.blogPublished, sub: `${counts.blogDrafts} drafts`, spark: [], color: '#a855f7' }
                 ].map(s => (
                   <div className="card stat-mini" key={s.label}>
                     <div className="stat-mini-top"><span>{s.label}</span></div>
@@ -345,6 +368,24 @@ export default function Dashboard({ user }) {
                     <button onClick={() => go('messages')} className="button secondary">Open Messages</button>
                     <button onClick={() => go('projects')} className="button primary">Add Project</button>
                   </div>
+                </div>
+                <div className="card">
+                  <div className="card-header"><div><h3 className="card-title">Latest posts</h3><p className="card-subtitle">Your most recent blog posts</p></div><button onClick={() => go('blog')} className="link-button">View all →</button></div>
+                  {loading ? <Spinner label="Loading..."/> : blogPosts.length === 0 ? <div className="card-body"><EmptyState text="No blog posts yet."/></div> : (
+                    <div className="post-mini">
+                      {blogPosts.map(post => {
+                        const scheduled = post.status === 'published' && post.published_at && new Date(post.published_at).getTime() > Date.now()
+                        const status = post.status === 'published' ? (scheduled ? 'scheduled' : 'published') : 'draft'
+                        return (
+                          <button key={post.id} onClick={() => nav(`/admin/blog/${post.id}`)} className="post-mini-row">
+                            <span className={`status-pill ${status}`}>{status === 'scheduled' ? 'Scheduled' : status === 'published' ? 'Published' : 'Draft'}</span>
+                            <span className="post-mini-title">{post.title || 'Untitled'}</span>
+                            <span className="post-mini-date">{relativeTime(post.updated_at || post.created_at)}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
