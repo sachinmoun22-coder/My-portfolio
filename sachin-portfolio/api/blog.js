@@ -1,4 +1,4 @@
-const { esc, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate } = require('./_layout');
+const { esc, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate, displayTitle } = require('./_layout');
 
 const PAGE_SIZE = 9;
 
@@ -57,6 +57,10 @@ module.exports = async function handler(req, res) {
     if (category) params.set('category', 'eq.' + category);
     posts = await sbGet(params.toString());
     if (!Array.isArray(posts)) posts = [];
+    posts = posts.map(function (post) {
+      if (post) post.title = displayTitle(post.title);
+      return post;
+    });
 
     var categoryParams = new URLSearchParams();
     categoryParams.set('select', 'category');

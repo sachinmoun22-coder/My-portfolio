@@ -590,19 +590,21 @@ PF_API.get('projects?select=id,title,description,tech_stack,link,image_url,categ
 try{
 PF_LOADER.defer(function(){
 (function(){
+function blogDisplayTitle(value){var text=String(value||'').replace(/\s+/g,' ').trim();if(!text)return '';var hyphens=(text.match(/-/g)||[]).length;if(/\s/.test(text)||hyphens<2)return text;var acronyms={ai:'AI',seo:'SEO',ppc:'PPC',smm:'SMM',sem:'SEM',api:'API',roi:'ROI',cro:'CRO',ctr:'CTR',saas:'SaaS'};return text.split('-').filter(Boolean).map(function(word){var lower=word.toLowerCase();if(acronyms[lower])return acronyms[lower];return word.charAt(0).toUpperCase()+word.slice(1)}).join(' ')}
 PF_API.get('blog_posts?select=title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time&status=in.(published,scheduled)&published_at=lte.'+encodeURIComponent(new Date().toISOString())+'&order=published_at.desc&limit=3').then(function(data){
 if(!data||!data.length)return;
 var grid=document.getElementById('bloggrid'),sec=document.getElementById('blog');
 if(!grid||!sec)return;
 grid.textContent='';
 data.forEach(function(p){
+var postTitle=blogDisplayTitle(p.title)||'Untitled';
 var a=document.createElement('a');a.className='blogcard';a.href='/blog/'+encodeURIComponent(p.slug||'');
 var th=document.createElement('div');th.className='thumb';
-if(p.cover_image_url){var img=document.createElement('img');img.src=p.cover_image_url;img.alt=p.cover_alt||p.title||'Blog post cover';img.loading='lazy';img.decoding='async';th.appendChild(img)}
+if(p.cover_image_url){var img=document.createElement('img');img.src=p.cover_image_url;img.alt=p.cover_alt||postTitle||'Blog post cover';img.loading='lazy';img.decoding='async';th.appendChild(img)}
 else{var ph=document.createElement('div');ph.className='ph';ph.textContent=(p.category||'Blog').charAt(0).toUpperCase();th.appendChild(ph)}
 var bd=document.createElement('div');bd.className='bd';
 if(p.category){var cat=document.createElement('span');cat.className='cat';cat.textContent=p.category;bd.appendChild(cat)}
-var h=document.createElement('h3');h.textContent=p.title||'Untitled';bd.appendChild(h);
+var h=document.createElement('h3');h.textContent=postTitle;bd.appendChild(h);
 if(p.excerpt){var ex=document.createElement('p');ex.textContent=p.excerpt.length>130?p.excerpt.slice(0,129).replace(/\s+\S*$/,'')+'…':p.excerpt;bd.appendChild(ex)}
 var meta=document.createElement('span');meta.className='bm';var d=p.published_at?new Date(p.published_at):null;var dateText=(d&&!isNaN(d))?d.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}):'';var rt=p.reading_time?p.reading_time+' min read':'';meta.textContent=[dateText,rt].filter(Boolean).join(' · ');bd.appendChild(meta);
 var rm=document.createElement('span');rm.className='rm';rm.textContent='Read more →';bd.appendChild(rm);

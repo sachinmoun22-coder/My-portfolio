@@ -1,4 +1,6 @@
 const DEFAULT_SITE = 'https://my-portfolio-sachin-portfolio.vercel.app';
+const DEFAULT_SUPABASE_URL = 'https://qiwplbvrbhvgojtcckug.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFpd3BsYnZyYmh2Z29qdGNja3VnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU0ODIwODIsImV4cCI6MjExMTA1ODA4Mn0.anoP9Qo0ulM65M7LRD2NlUnYL7pcuI-jqhdw_SgIWnQ';
 
 function esc(value) {
   return String(value == null ? '' : value)
@@ -47,10 +49,27 @@ function truncate(value, length) {
   return text.slice(0, length - 1).replace(/\s+\S*$/, '') + '…';
 }
 
+function displayTitle(value) {
+  var text = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  var hyphens = (text.match(/-/g) || []).length;
+  if (/\s/.test(text) || hyphens < 2) return text;
+  var acronyms = { ai: 'AI', seo: 'SEO', ppc: 'PPC', smm: 'SMM', sem: 'SEM', api: 'API', roi: 'ROI', cro: 'CRO', ctr: 'CTR', saas: 'SaaS' };
+  return text
+    .split('-')
+    .filter(Boolean)
+    .map(function (word) {
+      var lower = word.toLowerCase();
+      if (acronyms[lower]) return acronyms[lower];
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(' ');
+}
+
 function sbGet(query) {
-  var url = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-  var key = process.env.SUPABASE_ANON_KEY || '';
-  if (!url || !key) return Promise.reject(new Error('Missing SUPABASE_URL or SUPABASE_ANON_KEY'));
+  var url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
+  var key = String(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
+  if (!url || !key) return Promise.reject(new Error('Missing Supabase configuration'));
   return fetch(url + '/rest/v1/blog_posts?' + query, {
     headers: {
       apikey: key,
@@ -184,6 +203,7 @@ module.exports = {
   formatDate: formatDate,
   readingTime: readingTime,
   truncate: truncate,
+  displayTitle: displayTitle,
   sbGet: sbGet,
   renderPage: renderPage
 };

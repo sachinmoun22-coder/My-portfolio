@@ -1,7 +1,7 @@
 const { marked } = require('marked');
 const sanitizeHtml = require('sanitize-html');
 const {
-  esc, absoluteUrl, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate
+  esc, absoluteUrl, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate, displayTitle
 } = require('./_layout');
 
 const ALLOWED_TAGS = ['h2', 'h3', 'h4', 'p', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'strong', 'em', 'a', 'img', 'hr'];
@@ -158,6 +158,7 @@ module.exports = async function handler(req, res) {
     return;
   }
 
+  post.title = displayTitle(post.title);
   var postSlug = String(post.slug || slug);
   var canonical = site + '/blog/' + encodeURIComponent(postSlug);
   var title = post.seo_title ? String(post.seo_title) : String(post.title) + ' | Sachin Moun';
@@ -198,7 +199,10 @@ module.exports = async function handler(req, res) {
   } catch (err) {
     related = [];
   }
-  related = related.slice(0, 3);
+  related = related.slice(0, 3).map(function (item) {
+    if (item) item.title = displayTitle(item.title);
+    return item;
+  });
 
   var cover = post.cover_image_url
     ? '<figure class="post-cover"><img src="' + esc(post.cover_image_url) + '" alt="' + esc(post.cover_alt || post.title) + '" loading="eager" decoding="async"></figure>'

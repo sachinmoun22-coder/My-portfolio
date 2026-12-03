@@ -31,6 +31,19 @@ function copySlug(slug) {
   return `${base}-copy-${Date.now().toString(36)}`
 }
 
+function displayTitle(value) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  const hyphens = (text.match(/-/g) || []).length
+  if (/\s/.test(text) || hyphens < 2) return text
+  const acronyms = { ai: 'AI', seo: 'SEO', ppc: 'PPC', smm: 'SMM', sem: 'SEM', api: 'API', roi: 'ROI', cro: 'CRO', ctr: 'CTR', saas: 'SaaS' }
+  return text
+    .split('-')
+    .filter(Boolean)
+    .map(word => acronyms[word.toLowerCase()] || word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ')
+}
+
 export default function Blog({ notify }) {
   const nav = useNavigate()
   const [rows, setRows] = useState([])
@@ -62,7 +75,7 @@ export default function Blog({ notify }) {
     setBusy(true)
     try {
       const payload = {
-        title: `${row.title || 'Untitled'} (Copy)`,
+        title: `${displayTitle(row.title) || 'Untitled'} (Copy)`,
         slug: copySlug(row.slug),
         excerpt: row.excerpt || null,
         content: row.content || '',
@@ -147,7 +160,7 @@ export default function Blog({ notify }) {
     return rows.filter(row => {
       const key = statusOf(row).key
       const matchesTab = tab === 'All' || (tab === 'Published' ? key === 'published' : tab === 'Scheduled' ? key === 'scheduled' : key === 'draft')
-      const matchesQuery = !q || [row.title, row.category].some(value => (value || '').toLowerCase().includes(q))
+      const matchesQuery = !q || [row.title, displayTitle(row.title), row.category].some(value => (value || '').toLowerCase().includes(q))
       return matchesTab && matchesQuery
     })
   }, [rows, search, tab])
@@ -159,10 +172,10 @@ export default function Blog({ notify }) {
     const live = st.key === 'published' && SITE_URL
     return (
       <div className="table-actions">
-        {live && <a href={`${SITE_URL}/blog/${row.slug}`} target="_blank" rel="noopener noreferrer" className="button secondary icon-only" aria-label={`View ${row.title} live`} title="View live"><ExternalLink className="icon-16"/></a>}
-        <button onClick={() => openEdit(row)} className="button secondary icon-only" aria-label={`Edit ${row.title}`} title="Edit"><Icon name="edit" className="icon-16"/></button>
-        <button onClick={() => duplicate(row)} disabled={busy} className="button secondary icon-only" aria-label={`Duplicate ${row.title}`} title="Duplicate"><Copy className="icon-16"/></button>
-        <button onClick={() => setConfirmId(row.id)} disabled={busy} className="button danger icon-only" aria-label={`Delete ${row.title}`} title="Delete"><Icon name="trash" className="icon-16"/></button>
+        {live && <a href={`${SITE_URL}/blog/${row.slug}`} target="_blank" rel="noopener noreferrer" className="button secondary icon-only" aria-label={`View ${displayTitle(row.title)} live`} title="View live"><ExternalLink className="icon-16"/></a>}
+        <button onClick={() => openEdit(row)} className="button secondary icon-only" aria-label={`Edit ${displayTitle(row.title)}`} title="Edit"><Icon name="edit" className="icon-16"/></button>
+        <button onClick={() => duplicate(row)} disabled={busy} className="button secondary icon-only" aria-label={`Duplicate ${displayTitle(row.title)}`} title="Duplicate"><Copy className="icon-16"/></button>
+        <button onClick={() => setConfirmId(row.id)} disabled={busy} className="button danger icon-only" aria-label={`Delete ${displayTitle(row.title)}`} title="Delete"><Icon name="trash" className="icon-16"/></button>
       </div>
     )
   }
@@ -195,7 +208,7 @@ export default function Blog({ notify }) {
       {loading ? <Spinner label="Loading posts..."/> : rows.length === 0 ? <EmptyState text="No blog posts yet. Create your first one."/> : visible.length === 0 ? <EmptyState text="No matching posts."/> : (
         <>
           <div className="card table-wrap blog-table-wrap">
-            <table className="data-table">
+            <table className="data-table blog-data-table">
               <thead><tr><th>Post</th><th>Category</th><th>Status</th><th>SEO</th><th>Date</th><th>Reading</th><th>Actions</th></tr></thead>
               <tbody>
                 {visible.map(row => {
@@ -207,7 +220,7 @@ export default function Blog({ notify }) {
                         <div className="project-cell">
                           {row.cover_image_url ? <img src={row.cover_image_url} alt={row.cover_alt || ''} className="thumb"/> : <span className="thumb thumb-placeholder"><Icon name="image" className="icon-20"/></span>}
                           <div className="blog-title-cell">
-                            <span className="table-title">{row.title || 'Untitled'}</span>
+                            <span className="table-title">{displayTitle(row.title) || 'Untitled'}</span>
                             <span className="blog-slug">/blog/{row.slug}</span>
                             {row.noindex && <span className="status-pill warning blog-flags">Hidden from Google</span>}
                           </div>
@@ -238,7 +251,7 @@ export default function Blog({ notify }) {
                       <span className={`status-pill ${st.key}`}>{st.label}</span>
                       <span className="cell-muted">{formatDate(row.published_at || row.created_at)}</span>
                     </div>
-                    <h3 className="blog-card-title">{row.title || 'Untitled'}</h3>
+                    <h3 className="blog-card-title">{displayTitle(row.title) || 'Untitled'}</h3>
                     <p className="blog-slug">/blog/{row.slug}</p>
                     <div className="blog-card-badges">
                       <span className={`status-pill seo-score-pill ${score === 15 ? 'success' : score >= 10 ? 'warning' : 'danger'}`}>SEO {score}/15</span>
