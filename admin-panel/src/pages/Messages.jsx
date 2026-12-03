@@ -109,7 +109,7 @@ export default function Messages({ notify, onChange }) {
             {!selected ? <div className="empty-detail">Select a message to read it.</div> : (
               <>
                 <div className="message-detail-header">
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                  <div className="message-detail-title-row">
                     <h3>{selected.name || 'Anonymous'}</h3>
                     <span className={`status-pill ${selected.is_read ? 'read' : 'unread'}`}>{selected.is_read ? 'Read' : 'Unread'}</span>
                   </div>

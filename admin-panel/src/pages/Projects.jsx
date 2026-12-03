@@ -135,7 +135,7 @@ export default function Projects({ notify, onChange }) {
               {visible.map(r => (
                 <tr key={r.id}>
                   <td>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                    <div className="project-cell">
                       {r.image_url ? <img src={r.image_url} alt="" className="thumb"/> : <span className="thumb thumb-placeholder"><Icon name="image" className="icon-20"/></span>}
                       <div><span className="table-title">{r.title}</span><p className="table-muted">{r.description || 'No description'}</p></div>
                     </div>
