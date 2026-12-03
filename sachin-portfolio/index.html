@@ -201,9 +201,11 @@ footer{animation:fadeUp 1s 1.2s both}
 
 /* About & FAQ sections */
 .about{display:grid;grid-template-columns:1fr 1fr;gap:40px;align-items:start}
+.about-left{min-width:0}
 @media(max-width:800px){.about{grid-template-columns:1fr}}
 .about-text{font-size:17px;line-height:1.8}
 .about-text p{margin:0 0 16px}
+.about-bio{font-size:17px;line-height:1.8;margin:0 0 16px}
 .about-tools{margin-top:24px}
 .about-tools h3{font-size:22px;margin:0 0 14px}
 .about-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:22px}
@@ -265,10 +267,12 @@ img[data-src].loaded{opacity:1}
 <section id="about" class="rv">
 <h2>About <span class="g">Sachin Moun</span></h2>
 <div class="about">
+<div class="about-left">
 <div class="about-text">
 <p>I'm Sachin Moun, a digital marketing specialist who combines traditional marketing expertise with modern AI tools to deliver faster, smarter results. With hands-on experience in SEO, social media marketing, Google & Meta Ads, and AI-powered automation, I help businesses grow their online presence, generate qualified leads, and increase revenue.</p>
 <p>My approach blends data-driven strategy with creative execution — whether it's ranking content on Google, scaling ad campaigns with AI-generated creatives, or building automated workflows that nurture leads 24/7. I've helped local brands 5x their Instagram following, achieved 3.5x ROAS on e-commerce ads, and grown organic traffic by 120% using AI-assisted SEO.</p>
-<p>I'm a digital marketing student from Kaithal, Haryana. I use AI tools to plan content, build campaigns and create videos.</p>
+</div>
+<p class="about-bio">I'm a digital marketing student from Kaithal, Haryana. I use AI tools to plan content, build campaigns and create videos.</p>
 <div class="about-tools">
 <h3>Tools I Use</h3>
 <div class="chips" style="display:flex;flex-wrap:wrap;gap:8px">
