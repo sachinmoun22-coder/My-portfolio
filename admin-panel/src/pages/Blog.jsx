@@ -3,14 +3,18 @@ import { useNavigate } from 'react-router-dom'
 import { Copy, ExternalLink } from 'lucide-react'
 import { supabase } from '../supabase'
 import { Confirm, EmptyState, ErrorBanner, Icon, inputClass, Spinner } from '../components/ui'
+import { buildSeoChecks, seoScoreOf } from '../lib/blogRules'
 
 const SITE_URL = (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '')
 
+function isLive(row) {
+  if (row.status !== 'published' && row.status !== 'scheduled') return false
+  return !row.published_at || new Date(row.published_at).getTime() <= Date.now()
+}
+
 function statusOf(row) {
-  if (row.status === 'published') {
-    const when = row.published_at ? new Date(row.published_at).getTime() : 0
-    if (when && when > Date.now()) return { key: 'scheduled', label: 'Scheduled' }
-    return { key: 'published', label: 'Published' }
+  if (row.status === 'published' || row.status === 'scheduled') {
+    return isLive(row) ? { key: 'published', label: 'Published' } : { key: 'scheduled', label: 'Scheduled' }
   }
   return { key: 'draft', label: 'Draft' }
 }
@@ -70,8 +74,19 @@ export default function Blog({ notify }) {
         published_at: null,
         seo_title: row.seo_title || null,
         seo_description: row.seo_description || null,
+        faq: Array.isArray(row.faq) ? row.faq : [],
         author: row.author || 'Sachin Moun',
-        reading_time: row.reading_time || 1
+        reading_time: row.reading_time || 1,
+        focus_keyword: row.focus_keyword || null,
+        experience_notes: row.experience_notes || null,
+        target_reader: row.target_reader || null,
+        language: row.language || 'English',
+        outline: Array.isArray(row.outline) ? row.outline : [],
+        facts: Array.isArray(row.facts) ? row.facts.map(item => ({ text: item?.text || '', checked: false })) : [],
+        facts_checked: false,
+        checklist: {},
+        internal_links: Array.isArray(row.internal_links) ? row.internal_links : [],
+        noindex: false
       }
       const { error: e } = await supabase.from('blog_posts').insert(payload)
       if (e) throw e
@@ -106,16 +121,32 @@ export default function Blog({ notify }) {
     }
   }
 
+  const publishedSlugs = useMemo(
+    () => rows.filter(isLive).map(row => row.slug).filter(Boolean),
+    [rows]
+  )
+
   const counts = useMemo(() => {
-    const published = rows.filter(r => r.status === 'published').length
-    const drafts = rows.filter(r => r.status !== 'published').length
-    return { published, drafts }
+    const published = rows.filter(row => statusOf(row).key === 'published').length
+    const scheduled = rows.filter(row => statusOf(row).key === 'scheduled').length
+    const drafts = rows.filter(row => statusOf(row).key === 'draft').length
+    return { published, scheduled, drafts }
   }, [rows])
+
+  const scoreOf = useMemo(() => {
+    const map = new Map()
+    rows.forEach(row => {
+      const checks = buildSeoChecks(row, { slugUnique: true, publishedSlugs })
+      map.set(row.id, seoScoreOf(checks))
+    })
+    return map
+  }, [rows, publishedSlugs])
 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase()
     return rows.filter(row => {
-      const matchesTab = tab === 'All' || (tab === 'Published' ? row.status === 'published' : row.status !== 'published')
+      const key = statusOf(row).key
+      const matchesTab = tab === 'All' || (tab === 'Published' ? key === 'published' : tab === 'Scheduled' ? key === 'scheduled' : key === 'draft')
       const matchesQuery = !q || [row.title, row.category].some(value => (value || '').toLowerCase().includes(q))
       return matchesTab && matchesQuery
     })
@@ -142,7 +173,7 @@ export default function Blog({ notify }) {
         <div className="page-heading">
           <p className="eyebrow">Content</p>
           <h2>Blog Posts</h2>
-          <p>{counts.published} published, {counts.drafts} drafts</p>
+          <p>{counts.published} published, {counts.scheduled} scheduled, {counts.drafts} drafts</p>
         </div>
         <button onClick={() => nav('/admin/blog/new')} className="button primary"><Icon name="plus" className="icon-18"/>New post</button>
       </div>
@@ -151,7 +182,7 @@ export default function Blog({ notify }) {
 
       <div className="toolbar">
         <div className="tabs" role="tablist" aria-label="Filter blog posts">
-          {['All', 'Published', 'Draft'].map(item => (
+          {['All', 'Published', 'Scheduled', 'Draft'].map(item => (
             <button key={item} type="button" role="tab" aria-selected={tab === item} onClick={() => setTab(item)} className={`tab ${tab === item ? 'active' : ''}`}>{item}</button>
           ))}
         </div>
@@ -165,10 +196,11 @@ export default function Blog({ notify }) {
         <>
           <div className="card table-wrap blog-table-wrap">
             <table className="data-table">
-              <thead><tr><th>Post</th><th>Category</th><th>Status</th><th>Date</th><th>Reading</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Post</th><th>Category</th><th>Status</th><th>SEO</th><th>Date</th><th>Reading</th><th>Actions</th></tr></thead>
               <tbody>
                 {visible.map(row => {
                   const st = statusOf(row)
+                  const score = scoreOf.get(row.id) || 0
                   return (
                     <tr key={row.id}>
                       <td>
@@ -177,11 +209,13 @@ export default function Blog({ notify }) {
                           <div className="blog-title-cell">
                             <span className="table-title">{row.title || 'Untitled'}</span>
                             <span className="blog-slug">/blog/{row.slug}</span>
+                            {row.noindex && <span className="status-pill warning blog-flags">Hidden from Google</span>}
                           </div>
                         </div>
                       </td>
                       <td>{row.category ? <span className="tag">{row.category}</span> : <span className="cell-muted">—</span>}</td>
                       <td><span className={`status-pill ${st.key}`}>{st.label}</span></td>
+                      <td><span className={`status-pill seo-score-pill ${score === 15 ? 'success' : score >= 10 ? 'warning' : 'danger'}`}>SEO {score}/15</span></td>
                       <td className="cell-muted">{formatDate(row.published_at || row.created_at)}</td>
                       <td className="cell-muted">{row.reading_time || 1} min</td>
                       <td>{actions(row)}</td>
@@ -195,6 +229,7 @@ export default function Blog({ notify }) {
           <div className="blog-cards">
             {visible.map(row => {
               const st = statusOf(row)
+              const score = scoreOf.get(row.id) || 0
               return (
                 <article key={row.id} className="card blog-card">
                   {row.cover_image_url ? <img src={row.cover_image_url} alt={row.cover_alt || ''} className="blog-card-cover"/> : <div className="blog-card-cover blog-card-cover-empty"><Icon name="image" className="icon-24"/></div>}
@@ -205,6 +240,10 @@ export default function Blog({ notify }) {
                     </div>
                     <h3 className="blog-card-title">{row.title || 'Untitled'}</h3>
                     <p className="blog-slug">/blog/{row.slug}</p>
+                    <div className="blog-card-badges">
+                      <span className={`status-pill seo-score-pill ${score === 15 ? 'success' : score >= 10 ? 'warning' : 'danger'}`}>SEO {score}/15</span>
+                      {row.noindex && <span className="status-pill warning">Hidden from Google</span>}
+                    </div>
                     <div className="blog-card-meta">
                       {row.category ? <span className="tag">{row.category}</span> : <span className="cell-muted">Uncategorized</span>}
                       <span className="cell-muted">{row.reading_time || 1} min read</span>

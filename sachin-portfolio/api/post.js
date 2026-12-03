@@ -45,6 +45,19 @@ function tagList(tags) {
   return [];
 }
 
+function cleanFaq(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map(function (item) {
+      return {
+        q: String((item && item.q) || '').trim(),
+        a: String((item && item.a) || '').trim()
+      };
+    })
+    .filter(function (item) { return item.q && item.a; })
+    .slice(0, 20);
+}
+
 function relatedCard(post) {
   var href = '/blog/' + encodeURIComponent(String(post.slug || ''));
   var category = post.category ? String(post.category) : '';
@@ -109,7 +122,7 @@ module.exports = async function handler(req, res) {
     var params = new URLSearchParams();
     params.set('select', '*');
     params.set('slug', 'eq.' + slug);
-    params.set('status', 'eq.published');
+    params.set('status', 'in.(published,scheduled)');
     params.set('published_at', 'lte.' + now);
     params.set('limit', '1');
     var rows = await sbGet(params.toString());
@@ -156,12 +169,13 @@ module.exports = async function handler(req, res) {
   var category = post.category ? String(post.category) : '';
   var contentHtml = cleanContent(post.content);
   var tags = tagList(post.tags);
+  var faqs = cleanFaq(post.faq);
 
   var related = [];
   try {
     var relatedParams = new URLSearchParams();
     relatedParams.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
-    relatedParams.set('status', 'eq.published');
+    relatedParams.set('status', 'in.(published,scheduled)');
     relatedParams.set('published_at', 'lte.' + now);
     relatedParams.set('order', 'published_at.desc');
     relatedParams.set('limit', '3');
@@ -173,7 +187,7 @@ module.exports = async function handler(req, res) {
     if (!related.length) {
       var fallbackParams = new URLSearchParams();
       fallbackParams.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
-      fallbackParams.set('status', 'eq.published');
+      fallbackParams.set('status', 'in.(published,scheduled)');
       fallbackParams.set('published_at', 'lte.' + now);
       fallbackParams.set('order', 'published_at.desc');
       fallbackParams.set('limit', '3');
@@ -245,6 +259,20 @@ module.exports = async function handler(req, res) {
     ? '<div class="tags" aria-label="Tags">' + tags.map(function (tag) { return '<span class="tag">#' + esc(tag) + '</span>'; }).join('') + '</div>'
     : '';
 
+  var faqHtml = faqs.length
+    ? '<section class="post-faq" aria-label="Frequently asked questions" itemscope itemtype="https://schema.org/FAQPage">' +
+      '<h2>Frequently asked questions</h2>' +
+      faqs.map(function (item) {
+        return [
+          '<div class="faq-item" itemprop="mainEntity" itemscope itemtype="https://schema.org/Question">',
+          '<h3 itemprop="name">' + esc(item.q) + '</h3>',
+          '<div itemprop="acceptedAnswer" itemscope itemtype="https://schema.org/Answer"><p itemprop="text">' + esc(item.a) + '</p></div>',
+          '</div>'
+        ].join('');
+      }).join('') +
+      '</section>'
+    : '';
+
   var relatedHtml = related.length
     ? '<section class="related"><h2>Related posts</h2><div class="related-grid">' + related.map(relatedCard).join('') + '</div></section>'
     : '';
@@ -262,6 +290,7 @@ module.exports = async function handler(req, res) {
     cover,
     '<div class="post-content">' + contentHtml + '</div>',
     tagsHtml,
+    faqHtml,
     share,
     '<div class="author-box">',
     '<span class="author-avatar" aria-hidden="true">S</span>',
@@ -274,31 +303,43 @@ module.exports = async function handler(req, res) {
     '</main>'
   ].join('');
 
-  var jsonLd = {
-    '@context': 'https://schema.org',
-    '@graph': [
-      {
-        '@type': 'Article',
-        headline: post.seo_title || post.title,
-        description: description,
-        image: [ogImage],
-        datePublished: post.published_at,
-        dateModified: post.updated_at || post.published_at,
-        author: { '@type': 'Person', name: author, url: site + '/' },
-        publisher: { '@type': 'Person', name: 'Sachin Moun', url: site + '/' },
-        mainEntityOfPage: { '@type': 'WebPage', '@id': canonical },
-        keywords: tags.join(', ')
-      },
-      {
-        '@type': 'BreadcrumbList',
-        itemListElement: [
-          { '@type': 'ListItem', position: 1, name: 'Home', item: site + '/' },
-          { '@type': 'ListItem', position: 2, name: 'Blog', item: site + '/blog' },
-          { '@type': 'ListItem', position: 3, name: post.title, item: canonical }
-        ]
-      }
-    ]
-  };
+  var jsonLdGraph = [
+    {
+      '@type': 'Article',
+      headline: post.seo_title || post.title,
+      description: description,
+      image: [ogImage],
+      datePublished: post.published_at,
+      dateModified: post.updated_at || post.published_at,
+      author: { '@type': 'Person', name: author, url: site + '/' },
+      publisher: { '@type': 'Person', name: 'Sachin Moun', url: site + '/' },
+      mainEntityOfPage: { '@type': 'WebPage', '@id': canonical },
+      keywords: tags.join(', ')
+    },
+    {
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'Home', item: site + '/' },
+        { '@type': 'ListItem', position: 2, name: 'Blog', item: site + '/blog' },
+        { '@type': 'ListItem', position: 3, name: post.title, item: canonical }
+      ]
+    }
+  ];
+
+  if (faqs.length) {
+    jsonLdGraph.push({
+      '@type': 'FAQPage',
+      mainEntity: faqs.map(function (item) {
+        return {
+          '@type': 'Question',
+          name: item.q,
+          acceptedAnswer: { '@type': 'Answer', text: item.a }
+        };
+      })
+    });
+  }
+
+  var jsonLd = { '@context': 'https://schema.org', '@graph': jsonLdGraph };
 
   send(res, 200, renderPage({
     title: title,
@@ -307,6 +348,7 @@ module.exports = async function handler(req, res) {
     ogType: 'article',
     ogImage: ogImage,
     jsonLd: jsonLd,
+    noindex: !!post.noindex,
     active: 'blog',
     body: body + copyScript
   }));

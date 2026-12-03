@@ -49,7 +49,7 @@ module.exports = async function handler(req, res) {
   try {
     var params = new URLSearchParams();
     params.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
-    params.set('status', 'eq.published');
+    params.set('status', 'in.(published,scheduled)');
     params.set('published_at', 'lte.' + now);
     params.set('order', 'published_at.desc');
     params.set('limit', String(PAGE_SIZE + 1));
@@ -60,7 +60,7 @@ module.exports = async function handler(req, res) {
 
     var categoryParams = new URLSearchParams();
     categoryParams.set('select', 'category');
-    categoryParams.set('status', 'eq.published');
+    categoryParams.set('status', 'in.(published,scheduled)');
     categoryParams.set('published_at', 'lte.' + now);
     categoryParams.set('order', 'category.asc');
     var rows = await sbGet(categoryParams.toString());

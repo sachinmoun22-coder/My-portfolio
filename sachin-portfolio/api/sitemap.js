@@ -26,12 +26,12 @@ module.exports = async function handler(req, res) {
 
   try {
     var params = new URLSearchParams();
-    params.set('select', 'slug,updated_at');
-    params.set('status', 'eq.published');
+    params.set('select', 'slug,updated_at,noindex');
+    params.set('status', 'in.(published,scheduled)');
     params.set('published_at', 'lte.' + new Date().toISOString());
     params.set('order', 'published_at.desc');
     var rows = await sbGet(params.toString());
-    if (Array.isArray(rows)) posts = rows.filter(function (row) { return row && row.slug; });
+    if (Array.isArray(rows)) posts = rows.filter(function (row) { return row && row.slug && !row.noindex; });
   } catch (err) {
     posts = [];
   }

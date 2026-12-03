@@ -473,7 +473,7 @@ function PageContentEditor({ tab, notify, pageKey, title, desc }) {
     edu_1_title: 'Education 1 - Title', edu_1_meta: 'Education 1 - Year / Meta', edu_1_desc: 'Education 1 - Description',
     edu_2_title: 'Education 2 - Title', edu_2_meta: 'Education 2 - Year / Meta', edu_2_desc: 'Education 2 - Description',
     tools_list: 'Tools (comma separated)',
-    contact_email: 'Email', contact_phone: 'Phone', contact_linkedin: 'LinkedIn URL', contact_instagram: 'Instagram URL', contact_whatsapp: 'WhatsApp URL'
+    contact_email: 'Email', contact_phone: 'Phone', contact_linkedin: 'LinkedIn URL', contact_instagram: 'Instagram URL', contact_whatsapp: 'WhatsApp Number (with country code)'
   }[key] || key)
   const isLong = key => key.includes('desc') || key.includes('body') || key === 'hero_sub' || key === 'tools_list'
 

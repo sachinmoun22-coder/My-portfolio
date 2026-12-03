@@ -1,0 +1,4 @@
+project_id = "qiwplbvrbhvgojtcckug"
+
+[functions.ai-generate]
+verify_jwt = true
