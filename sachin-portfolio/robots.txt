@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 Disallow: /admin
-Sitemap: https://my-portfolio-sachin-portfolio.vercel.app/sitemap.xml
+Sitemap: https://sachin-moun.vercel.app/sitemap.xml

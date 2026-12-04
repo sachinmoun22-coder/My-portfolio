@@ -1,4 +1,4 @@
-const DEFAULT_SITE = 'https://my-portfolio-sachin-portfolio.vercel.app';
+const DEFAULT_SITE = 'https://sachin-moun.vercel.app';
 const DEFAULT_SUPABASE_URL = 'https://qiwplbvrbhvgojtcckug.supabase.co';
 const DEFAULT_SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFpd3BsYnZyYmh2Z29qdGNja3VnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTU0ODIwODIsImV4cCI6MjExMTA1ODA4Mn0.anoP9Qo0ulM65M7LRD2NlUnYL7pcuI-jqhdw_SgIWnQ';
 
