@@ -801,3 +801,50 @@ a { color: inherit; }
   .fact-input { flex-basis: 100%; }
   .switch-row { gap: 10px; }
 }
+
+/* Responsive polish */
+.admin-main { min-width: 0; }
+.admin-topbar { flex-wrap: wrap; }
+.topbar-heading h2 { overflow-wrap: anywhere; }
+.topbar-actions { min-width: 0; }
+.latest-msg-copy { flex: 1; }
+.form-card-title, .form-card-desc { overflow-wrap: anywhere; }
+.error-banner { align-items: flex-start; overflow-wrap: anywhere; }
+.toast { max-width: 100%; overflow-wrap: anywhere; }
+.table-wrap { -webkit-overflow-scrolling: touch; }
+.field-state { flex-wrap: wrap; }
+.field-state > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 1023px) {
+  .admin-sidebar.collapsed .sidebar-brand-text,
+  .admin-sidebar.collapsed .sidebar-group-title,
+  .admin-sidebar.collapsed .sidebar-email,
+  .admin-sidebar.collapsed .sidebar-promo { display: block; }
+  .admin-sidebar.collapsed .nav-label { display: inline; }
+  .admin-sidebar.collapsed .nav-badge { display: grid; }
+}
+
+@media (max-width: 700px) {
+  .admin-topbar { flex-direction: column; align-items: stretch; gap: 10px; }
+  .topbar-left { flex: 1 1 auto; }
+  .topbar-heading h2 { font-size: 17px; }
+  .topbar-actions { width: 100%; flex-wrap: nowrap; justify-content: space-between; }
+  .topbar-search { flex: 1 1 auto; width: auto; min-width: 0; }
+  .topbar-search-input { width: 100%; min-width: 0; }
+  .card-header { flex-wrap: wrap; }
+  .card-header > .link-button { white-space: normal; }
+  .form-card-head-row { flex-wrap: wrap; }
+  .editor-head-actions { margin-left: auto; }
+  .form-sticky-right { flex-wrap: wrap; justify-content: flex-end; }
+  .page-editor-head h2 { font-size: 24px; }
+}
+
+@media (max-width: 420px) {
+  .latest-msg-row { padding: 12px 14px; gap: 10px; }
+  .latest-msg-avatar { width: 34px; height: 34px; font-size: 13px; }
+  .latest-msg-time { font-size: 10px; }
+  .stat-mini-val { font-size: 26px; }
+  .inbox-big { font-size: 28px; }
+  .message-detail-title-row { flex-wrap: wrap; }
+  .blog-card-actions .table-actions { justify-content: flex-start; }
+}

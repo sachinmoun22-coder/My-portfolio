@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { supabase } from '../supabase'
-import { Confirm, EmptyState, ErrorBanner, Field, Icon, inputClass, Modal, Spinner } from '../components/ui'
+import { Confirm, EmptyState, ErrorBanner, Icon, inputClass, Modal, Spinner } from '../components/ui'
+import { Field, FormGrid, Input, Textarea } from '../components/Form'
 
 const blank = { icon: '', title: '', description: '', price: '', sort_order: 0 }
 
@@ -117,17 +118,15 @@ export default function Services({ notify, onChange }) {
         </div>
       )}
       {open && <Modal title={edit ? 'Edit service' : 'Add service'} onClose={() => setOpen(false)}>
-        <form onSubmit={save} className="form-grid">
-          <div className="form-row">
-            <Field label="Icon"><input value={form.icon} onChange={e => set('icon', e.target.value)} placeholder="🔍" className={inputClass}/></Field>
-            <Field label="Title"><input value={form.title} onChange={e => set('title', e.target.value)} placeholder="Service title" className={inputClass} required/></Field>
-          </div>
-          <Field label="Description"><textarea value={form.description} onChange={e => set('description', e.target.value)} rows="3" className={inputClass}/></Field>
-          <div className="form-row">
-            <Field label="Price"><input value={form.price} onChange={e => set('price', e.target.value)} placeholder="₹ / project" className={inputClass}/></Field>
-            <Field label="Sort order"><input type="number" value={form.sort_order} onChange={e => set('sort_order', e.target.value)} className={inputClass}/></Field>
-          </div>
-          <div className="form-actions">
+        <form onSubmit={save}>
+          <FormGrid>
+            <Field label="Icon" htmlFor="s-icon"><Input id="s-icon" value={form.icon} onChange={e => set('icon', e.target.value)} placeholder="🔍"/></Field>
+            <Field label="Title" htmlFor="s-title"><Input id="s-title" value={form.title} onChange={e => set('title', e.target.value)} placeholder="Service title" required/></Field>
+            <Field label="Description" htmlFor="s-desc" span2><Textarea id="s-desc" value={form.description} onChange={e => set('description', e.target.value)} rows={3}/></Field>
+            <Field label="Price" htmlFor="s-price"><Input id="s-price" value={form.price} onChange={e => set('price', e.target.value)} placeholder="₹ / project"/></Field>
+            <Field label="Sort order" htmlFor="s-sort"><Input id="s-sort" type="number" value={form.sort_order} onChange={e => set('sort_order', e.target.value)}/></Field>
+          </FormGrid>
+          <div className="form-actions" style={{marginTop:20}}>
             <button type="button" onClick={() => setOpen(false)} className="button secondary">Cancel</button>
             <button type="submit" disabled={busy} className="button primary">{busy ? 'Saving...' : edit ? 'Update' : 'Save'}</button>
           </div>

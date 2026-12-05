@@ -405,7 +405,7 @@ async function callAI(system: string, user: string, jsonMode = true): Promise<st
       return callOpenAICompatible('https://api.groq.com/openai/v1/chat/completions', system, user, jsonMode)
     case 'openrouter':
       return callOpenAICompatible('https://openrouter.ai/api/v1/chat/completions', system, user, jsonMode, {
-        'HTTP-Referer': Deno.env.get('SITE_URL') || 'https://my-portfolio-sachin-portfolio.vercel.app',
+        'HTTP-Referer': Deno.env.get('SITE_URL') || 'https://sachin-moun.vercel.app',
         'X-Title': 'Sachin Moun Portfolio Admin',
       })
     case 'gemini':
