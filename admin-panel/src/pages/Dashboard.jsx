@@ -3,6 +3,7 @@ import { supabase } from '../supabase'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { Bell, Search, Sparkles } from 'lucide-react'
 import { Area, AreaChart, ResponsiveContainer, Tooltip } from 'recharts'
+import AutoBlog from './AutoBlog'
 import Blog from './Blog'
 import Messages from './Messages'
 import Projects from './Projects'
@@ -25,7 +26,8 @@ const tabs = [
   { id: 'contact', label: 'Contact', icon: 'messages' },
   { id: 'messages', label: 'Messages', icon: 'messages' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
-  { id: 'blog', label: 'Posts', icon: 'newspaper' }
+  { id: 'blog', label: 'Posts', icon: 'newspaper' },
+  { id: 'auto-blog', label: 'Auto Blog', icon: 'newspaper' }
 ]
 
 const navSections = [
@@ -33,7 +35,7 @@ const navSections = [
   { label: 'CONTENT', items: [tabs[4], tabs[3]] },
   { label: 'PAGES', items: [tabs[1], tabs[2], tabs[5], tabs[6], tabs[7], tabs[8]] },
   { label: 'INBOX', items: [tabs[9]] },
-  { label: 'BLOG', items: [tabs[11]] },
+  { label: 'BLOG', items: [tabs[11], tabs[12]] },
   { label: 'SITE', items: [tabs[10]] }
 ]
 
@@ -278,6 +280,7 @@ export default function Dashboard({ user }) {
             </Suspense>
           )}
           {!isBlogEditor && tab === 'blog' && <Blog notify={notify}/>}
+          {tab === 'auto-blog' && <AutoBlog notify={notify}/>}
           {tab === 'dashboard' && (
             <div className="dash-grid">
               <div className="dash-col-left">

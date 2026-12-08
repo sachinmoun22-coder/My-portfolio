@@ -207,6 +207,28 @@ a { color: var(--c); }
   font-size: 17px;
 }
 
+.blog-about {
+  margin: 0 auto 34px;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: linear-gradient(135deg, rgba(59, 130, 246, .12), rgba(34, 211, 238, .04));
+}
+
+.blog-about h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+  color: var(--text);
+}
+
+.blog-about p {
+  margin: 0;
+  max-width: 760px;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.7;
+}
+
 .blog-list { padding-bottom: 72px; }
 
 .filters {

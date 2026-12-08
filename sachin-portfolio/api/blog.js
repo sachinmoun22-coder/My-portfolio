@@ -1,6 +1,12 @@
-const { esc, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate, displayTitle } = require('./_layout');
+const { esc, formatDate, readingTime, renderPage, sbGet, sbGetTable, getSiteUrl, truncate, displayTitle } = require('./_layout');
 
 const PAGE_SIZE = 9;
+
+const BLOG_IDENTITY_DEFAULTS = {
+  name: 'AI Marketing Notes by Sachin Moun',
+  tagline: 'Simple AI-powered digital marketing for beginners',
+  about: "I'm Sachin Moun, a digital marketing student at Zed-King Institute, Kaithal. This blog shares simple, beginner-friendly ideas on using AI tools for SEO, content, social media and ads. Posts are written and published automatically by an AI workflow I built as part of my course project."
+};
 
 function pageHref(page, category) {
   var params = new URLSearchParams();
@@ -45,6 +51,11 @@ module.exports = async function handler(req, res) {
   var categories = [];
   var failed = false;
   var now = new Date().toISOString();
+  var identity = {
+    blog_name: BLOG_IDENTITY_DEFAULTS.name,
+    blog_tagline: BLOG_IDENTITY_DEFAULTS.tagline,
+    blog_about: BLOG_IDENTITY_DEFAULTS.about
+  };
 
   try {
     var params = new URLSearchParams();
@@ -79,14 +90,33 @@ module.exports = async function handler(req, res) {
     failed = true;
   }
 
+  try {
+    var identityParams = new URLSearchParams();
+    identityParams.set('select', 'key,value');
+    identityParams.set('key', 'in.(blog_name,blog_tagline,blog_about)');
+    var identityRows = await sbGetTable('site_content', identityParams.toString());
+    (Array.isArray(identityRows) ? identityRows : []).forEach(function (row) {
+      if (row && identity[row.key] != null && String(row.value || '').trim()) {
+        identity[row.key] = String(row.value).trim();
+      }
+    });
+  } catch (err) {
+    /* keep the default blog identity */
+  }
+
+  var blogName = identity.blog_name || BLOG_IDENTITY_DEFAULTS.name;
+  var blogTagline = identity.blog_tagline || BLOG_IDENTITY_DEFAULTS.tagline;
+  var blogAbout = identity.blog_about || BLOG_IDENTITY_DEFAULTS.about;
+
   var hasNext = posts.length > PAGE_SIZE;
   if (hasNext) posts = posts.slice(0, PAGE_SIZE);
 
-  var heading = category ? esc(category) + ' posts' : 'Blog';
-  var pageTitle = (category ? category + ' posts' : 'Blog') + (page > 1 ? ' – Page ' + page : '') + ' | Sachin Moun';
+  var heading = category ? esc(category) + ' posts' : esc(blogName);
+  var pageTitle = (category ? category + ' posts' : blogName) + (page > 1 ? ' – Page ' + page : '');
+  if (category) pageTitle += ' | ' + blogName;
   var description = category
     ? 'Articles about ' + category + ' by Sachin Moun — digital marketing with AI.'
-    : 'Insights on SEO, paid ads, social media and AI-powered marketing by Sachin Moun.';
+    : blogTagline + ' Read beginner-friendly guides on SEO, content, social media and ads.';
   var canonical = site + pageHref(page, category);
 
   var filters = '';
@@ -140,10 +170,14 @@ module.exports = async function handler(req, res) {
   var body = [
     '<main id="main">',
     '<header class="blog-hero wrap">',
-    '<p class="eyebrow">Insights</p>',
-    '<h1>' + (category ? heading : 'Latest from the <span class="grad">blog</span>') + '</h1>',
-    '<p class="lede">' + esc(description) + '</p>',
+    '<p class="eyebrow">Blog</p>',
+    '<h1>' + heading + '</h1>',
+    '<p class="lede">' + esc(category ? description : blogTagline) + '</p>',
     '</header>',
+    '<section class="wrap blog-about" aria-labelledby="blog-about-title">',
+    '<h2 id="blog-about-title">About this blog</h2>',
+    '<p>' + esc(blogAbout) + '</p>',
+    '</section>',
     '<div class="wrap blog-list">',
     filters,
     list,

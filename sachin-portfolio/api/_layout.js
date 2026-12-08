@@ -66,11 +66,11 @@ function displayTitle(value) {
     .join(' ');
 }
 
-function sbGet(query) {
+function sbGetTable(table, query) {
   var url = String(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/+$/, '');
   var key = String(process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || DEFAULT_SUPABASE_ANON_KEY).trim();
   if (!url || !key) return Promise.reject(new Error('Missing Supabase configuration'));
-  return fetch(url + '/rest/v1/blog_posts?' + query, {
+  return fetch(url + '/rest/v1/' + encodeURIComponent(table) + '?' + query, {
     headers: {
       apikey: key,
       Authorization: 'Bearer ' + key
@@ -79,6 +79,10 @@ function sbGet(query) {
     if (!res.ok) throw new Error('Supabase request failed with ' + res.status);
     return res.json();
   });
+}
+
+function sbGet(query) {
+  return sbGetTable('blog_posts', query);
 }
 
 function jsonLdScript(data) {
@@ -205,5 +209,6 @@ module.exports = {
   truncate: truncate,
   displayTitle: displayTitle,
   sbGet: sbGet,
+  sbGetTable: sbGetTable,
   renderPage: renderPage
 };
