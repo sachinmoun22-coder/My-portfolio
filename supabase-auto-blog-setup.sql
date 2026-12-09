@@ -2,10 +2,11 @@
 -- Auto Blog setup (Project 6)
 -- Run this in the Supabase SQL Editor AFTER supabase-blog-setup.sql.
 --
--- Before running:
---   1. Replace REPLACE_WITH_A_LONG_RANDOM_SECRET with a strong random value.
---      Add the SAME value as the AUTO_BLOG_SECRET Edge Function secret.
---   2. Replace YOUR_PROJECT_REF with your Supabase project ref.
+-- Before running the cron scheduler:
+--   The shared secret is generated automatically and stored in Supabase Vault.
+--   After running this file, copy it into the Edge Function secret AUTO_BLOG_SECRET:
+--     select decrypted_secret from vault.decrypted_secrets where name = 'auto_blog_secret';
+--   The function URL below already points at project qiwplbvrbhvgojtcckug.
 -- ============================================================================
 
 -- Extra blog_posts columns used by the admin editor and auto posts.
@@ -138,15 +139,17 @@ create extension if not exists pg_net;
 
 -- ---------------------------------------------------------------------------
 -- Scheduler secrets in Supabase Vault.
--- auto_blog_secret MUST match AUTO_BLOG_SECRET in Edge Function secrets.
+-- auto_blog_secret is generated here (256-bit random) and MUST be copied into
+-- the AUTO_BLOG_SECRET Edge Function secret so pg_cron and the function agree.
+-- Read it after running this file with:
+--   select decrypted_secret from vault.decrypted_secrets where name = 'auto_blog_secret';
 -- auto_blog_url is the deployed function URL.
--- Replace the two placeholders below before running this block.
 -- ---------------------------------------------------------------------------
 do $$
 begin
   if not exists (select 1 from vault.secrets where name = 'auto_blog_secret') then
     perform vault.create_secret(
-      'REPLACE_WITH_A_LONG_RANDOM_SECRET',
+      replace(gen_random_uuid()::text, '-', '') || replace(gen_random_uuid()::text, '-', ''),
       'auto_blog_secret',
       'Shared secret used by pg_cron to call the auto-blog Edge Function'
     );
@@ -154,7 +157,7 @@ begin
 
   if not exists (select 1 from vault.secrets where name = 'auto_blog_url') then
     perform vault.create_secret(
-      'https://YOUR_PROJECT_REF.supabase.co/functions/v1/auto-blog',
+      'https://qiwplbvrbhvgojtcckug.supabase.co/functions/v1/auto-blog',
       'auto_blog_url',
       'Deployed auto-blog Edge Function URL'
     );
