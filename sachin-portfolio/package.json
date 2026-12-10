@@ -5,9 +5,5 @@
   "description": "Sachin Moun portfolio with server-rendered blog",
   "engines": {
     "node": "20.x"
-  },
-  "dependencies": {
-    "marked": "4.3.0",
-    "sanitize-html": "^2.18.2"
   }
 }
