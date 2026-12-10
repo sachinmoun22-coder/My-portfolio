@@ -4,6 +4,6 @@
   "private": true,
   "description": "Sachin Moun portfolio with server-rendered blog",
   "engines": {
-    "node": "20.x"
+    "node": "26.x"
   }
 }
