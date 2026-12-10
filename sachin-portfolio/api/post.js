@@ -1,32 +1,17 @@
 const sanitizeHtml = require('sanitize-html');
+const { marked } = require('marked');
 const {
   esc, absoluteUrl, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate, displayTitle
 } = require('./_layout');
 
 const ALLOWED_TAGS = ['h2', 'h3', 'h4', 'p', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'strong', 'em', 'a', 'img', 'hr'];
-let _parseMarkdown;
 
-async function parseMarkdown(markdown) {
-  if (!_parseMarkdown) {
-    try {
-      const mod = require('marked');
-      const api = mod.marked || mod;
-      _parseMarkdown = function (src, opt) { return api.parse(src, opt); };
-    } catch (err) {
-      const mod = await import('marked');
-      const api = mod.marked || mod.default || mod;
-      _parseMarkdown = function (src, opt) { return api.parse(src, opt); };
-    }
-  }
-  return _parseMarkdown(String(markdown || ''), { gfm: true, breaks: false });
-}
-
-async function cleanContent(markdown) {
+function cleanContent(markdown) {
   let html = '';
   try {
-    html = await parseMarkdown(markdown);
+    html = marked.parse(String(markdown || ''), { gfm: true, breaks: false });
   } catch (err) {
-    console.error('Markdown parse failed:', err);
+    console.error('[post] Markdown parse failed:', err);
     const fallback = esc(String(markdown || '')).replace(/\n+/g, '</p><p>');
     return fallback ? '<p>' + fallback + '</p>' : '';
   }
@@ -126,105 +111,108 @@ function notFound(res, site) {
   }));
 }
 
+function errorPage(res, site, message, detail) {
+  var body = [
+    '<main id="main" class="wrap">',
+    '<section class="error-page">',
+    '<p class="eyebrow">Error</p>',
+    '<h1>' + esc(message || 'Blog unavailable') + '</h1>',
+    '<p>We could not load this post right now. Please try again shortly.</p>',
+    detail ? '<p style="font-size:12px;opacity:.65;word-break:break-word">' + esc(detail) + '</p>' : '',
+    '<a class="btn" href="/blog">Back to blog</a>',
+    '</section>',
+    '</main>'
+  ].join('');
+  send(res, 500, renderPage({
+    title: 'Blog unavailable | Sachin Moun',
+    description: 'The blog is temporarily unavailable.',
+    canonical: site + '/blog',
+    noindex: true,
+    active: 'blog',
+    body: body
+  }), 'no-store');
+}
+
 module.exports = async function handler(req, res) {
   var site = getSiteUrl();
-  var query = req.query || {};
-  var slug = typeof query.slug === 'string' ? query.slug.trim() : '';
-
-  if (!slug) {
-    notFound(res, site);
-    return;
-  }
-
-  var now = new Date().toISOString();
-  var post = null;
-  var failed = false;
-
   try {
-    var params = new URLSearchParams();
-    params.set('select', '*');
-    params.set('slug', 'eq.' + slug);
-    params.set('status', 'in.(published,scheduled)');
-    params.set('published_at', 'lte.' + now);
-    params.set('limit', '1');
-    var rows = await sbGet(params.toString());
-    if (Array.isArray(rows) && rows.length) post = rows[0];
-  } catch (err) {
-    failed = true;
-  }
+    var query = req.query || {};
+    var slug = typeof query.slug === 'string' ? query.slug.trim() : '';
 
-  if (failed) {
-    var errorBody = [
-      '<main id="main" class="wrap">',
-      '<section class="error-page">',
-      '<p class="eyebrow">Error</p>',
-      '<h1>Blog unavailable</h1>',
-      '<p>We could not load this post right now. Please try again shortly.</p>',
-      '<a class="btn" href="/blog">Back to blog</a>',
-      '</section>',
-      '</main>'
-    ].join('');
-    send(res, 500, renderPage({
-      title: 'Blog unavailable | Sachin Moun',
-      description: 'The blog is temporarily unavailable.',
-      canonical: site + '/blog',
-      noindex: true,
-      active: 'blog',
-      body: errorBody
-    }), 'no-store');
-    return;
-  }
-
-  if (!post) {
-    notFound(res, site);
-    return;
-  }
-
-  post.title = displayTitle(post.title);
-  var postSlug = String(post.slug || slug);
-  var canonical = site + '/blog/' + encodeURIComponent(postSlug);
-  var title = post.seo_title ? String(post.seo_title) : String(post.title) + ' | Sachin Moun';
-  var description = post.seo_description
-    ? String(post.seo_description)
-    : (post.excerpt ? String(post.excerpt) : truncate(post.content, 160));
-  var ogImage = post.cover_image_url ? absoluteUrl(post.cover_image_url, site) : site + '/og-image.png';
-  var author = post.author ? String(post.author) : 'Sachin Moun';
-  var category = post.category ? String(post.category) : '';
-  var contentHtml = await cleanContent(post.content);
-  var tags = tagList(post.tags);
-  var faqs = cleanFaq(post.faq);
-
-  var related = [];
-  try {
-    var relatedParams = new URLSearchParams();
-    relatedParams.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
-    relatedParams.set('status', 'in.(published,scheduled)');
-    relatedParams.set('published_at', 'lte.' + now);
-    relatedParams.set('order', 'published_at.desc');
-    relatedParams.set('limit', '3');
-    if (post.category) relatedParams.set('category', 'eq.' + post.category);
-    if (post.id != null) relatedParams.set('id', 'neq.' + post.id);
-    var relatedRows = await sbGet(relatedParams.toString());
-    if (Array.isArray(relatedRows)) related = relatedRows;
-
-    if (!related.length) {
-      var fallbackParams = new URLSearchParams();
-      fallbackParams.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
-      fallbackParams.set('status', 'in.(published,scheduled)');
-      fallbackParams.set('published_at', 'lte.' + now);
-      fallbackParams.set('order', 'published_at.desc');
-      fallbackParams.set('limit', '3');
-      if (post.id != null) fallbackParams.set('id', 'neq.' + post.id);
-      var fallbackRows = await sbGet(fallbackParams.toString());
-      if (Array.isArray(fallbackRows)) related = fallbackRows;
+    if (!slug) {
+      notFound(res, site);
+      return;
     }
-  } catch (err) {
-    related = [];
-  }
-  related = related.slice(0, 3).map(function (item) {
-    if (item) item.title = displayTitle(item.title);
-    return item;
-  });
+
+    var now = new Date().toISOString();
+    var post = null;
+
+    try {
+      var params = new URLSearchParams();
+      params.set('select', '*');
+      params.set('slug', 'eq.' + slug);
+      params.set('status', 'in.(published,scheduled)');
+      params.set('published_at', 'lte.' + now);
+      params.set('limit', '1');
+      var rows = await sbGet(params.toString());
+      if (Array.isArray(rows) && rows.length) post = rows[0];
+    } catch (err) {
+      console.error('[post] Supabase fetch failed:', err && err.stack ? err.stack : err);
+      errorPage(res, site, 'Blog unavailable');
+      return;
+    }
+
+    if (!post) {
+      notFound(res, site);
+      return;
+    }
+
+    post.title = displayTitle(post.title);
+    var postSlug = String(post.slug || slug);
+    var canonical = site + '/blog/' + encodeURIComponent(postSlug);
+    var title = post.seo_title ? String(post.seo_title) : String(post.title) + ' | Sachin Moun';
+    var description = post.seo_description
+      ? String(post.seo_description)
+      : (post.excerpt ? String(post.excerpt) : truncate(post.content, 160));
+    var ogImage = post.cover_image_url ? absoluteUrl(post.cover_image_url, site) : site + '/og-image.png';
+    var author = post.author ? String(post.author) : 'Sachin Moun';
+    var category = post.category ? String(post.category) : '';
+    var contentHtml = cleanContent(post.content);
+    var tags = tagList(post.tags);
+    var faqs = cleanFaq(post.faq);
+
+    var related = [];
+    try {
+      var relatedParams = new URLSearchParams();
+      relatedParams.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
+      relatedParams.set('status', 'in.(published,scheduled)');
+      relatedParams.set('published_at', 'lte.' + now);
+      relatedParams.set('order', 'published_at.desc');
+      relatedParams.set('limit', '3');
+      if (post.category) relatedParams.set('category', 'eq.' + post.category);
+      if (post.id != null) relatedParams.set('id', 'neq.' + post.id);
+      var relatedRows = await sbGet(relatedParams.toString());
+      if (Array.isArray(relatedRows)) related = relatedRows;
+
+      if (!related.length) {
+        var fallbackParams = new URLSearchParams();
+        fallbackParams.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
+        fallbackParams.set('status', 'in.(published,scheduled)');
+        fallbackParams.set('published_at', 'lte.' + now);
+        fallbackParams.set('order', 'published_at.desc');
+        fallbackParams.set('limit', '3');
+        if (post.id != null) fallbackParams.set('id', 'neq.' + post.id);
+        var fallbackRows = await sbGet(fallbackParams.toString());
+        if (Array.isArray(fallbackRows)) related = fallbackRows;
+      }
+    } catch (err) {
+      console.error('[post] Related posts fetch failed:', err && err.stack ? err.stack : err);
+      related = [];
+    }
+    related = related.slice(0, 3).map(function (item) {
+      if (item) item.title = displayTitle(item.title);
+      return item;
+    });
 
   var cover = post.cover_image_url
     ? '<figure class="post-cover"><img src="' + esc(post.cover_image_url) + '" alt="' + esc(post.cover_alt || post.title) + '" loading="eager" decoding="async"></figure>'
@@ -378,4 +366,15 @@ module.exports = async function handler(req, res) {
     active: 'blog',
     body: body + copyScript
   }));
+  } catch (err) {
+    console.error('[post] Unhandled error:', err && err.stack ? err.stack : err);
+    try {
+      errorPage(res, getSiteUrl(), 'Blog unavailable');
+    } catch (inner) {
+      console.error('[post] Failed to render error page:', inner && inner.stack ? inner.stack : inner);
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Blog unavailable');
+    }
+  }
 };

@@ -41,68 +41,71 @@ function card(post) {
 }
 
 module.exports = async function handler(req, res) {
-  var site = getSiteUrl();
-  var query = req.query || {};
-  var page = parseInt(query.page, 10);
-  if (!isFinite(page) || page < 1) page = 1;
-  var category = typeof query.category === 'string' ? query.category.trim() : '';
-
-  var posts = [];
-  var categories = [];
-  var failed = false;
-  var now = new Date().toISOString();
-  var identity = {
-    blog_name: BLOG_IDENTITY_DEFAULTS.name,
-    blog_tagline: BLOG_IDENTITY_DEFAULTS.tagline,
-    blog_about: BLOG_IDENTITY_DEFAULTS.about
-  };
-
   try {
-    var params = new URLSearchParams();
-    params.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
-    params.set('status', 'in.(published,scheduled)');
-    params.set('published_at', 'lte.' + now);
-    params.set('order', 'published_at.desc');
-    params.set('limit', String(PAGE_SIZE + 1));
-    params.set('offset', String((page - 1) * PAGE_SIZE));
-    if (category) params.set('category', 'eq.' + category);
-    posts = await sbGet(params.toString());
-    if (!Array.isArray(posts)) posts = [];
-    posts = posts.map(function (post) {
-      if (post) post.title = displayTitle(post.title);
-      return post;
-    });
+    var site = getSiteUrl();
+    var query = req.query || {};
+    var page = parseInt(query.page, 10);
+    if (!isFinite(page) || page < 1) page = 1;
+    var category = typeof query.category === 'string' ? query.category.trim() : '';
 
-    var categoryParams = new URLSearchParams();
-    categoryParams.set('select', 'category');
-    categoryParams.set('status', 'in.(published,scheduled)');
-    categoryParams.set('published_at', 'lte.' + now);
-    categoryParams.set('order', 'category.asc');
-    var rows = await sbGet(categoryParams.toString());
-    var seen = {};
-    (Array.isArray(rows) ? rows : []).forEach(function (row) {
-      if (row && row.category && !seen[row.category]) {
-        seen[row.category] = true;
-        categories.push(row.category);
-      }
-    });
-  } catch (err) {
-    failed = true;
-  }
+    var posts = [];
+    var categories = [];
+    var failed = false;
+    var now = new Date().toISOString();
+    var identity = {
+      blog_name: BLOG_IDENTITY_DEFAULTS.name,
+      blog_tagline: BLOG_IDENTITY_DEFAULTS.tagline,
+      blog_about: BLOG_IDENTITY_DEFAULTS.about
+    };
 
-  try {
-    var identityParams = new URLSearchParams();
-    identityParams.set('select', 'key,value');
-    identityParams.set('key', 'in.(blog_name,blog_tagline,blog_about)');
-    var identityRows = await sbGetTable('site_content', identityParams.toString());
-    (Array.isArray(identityRows) ? identityRows : []).forEach(function (row) {
-      if (row && identity[row.key] != null && String(row.value || '').trim()) {
-        identity[row.key] = String(row.value).trim();
-      }
-    });
-  } catch (err) {
-    /* keep the default blog identity */
-  }
+    try {
+      var params = new URLSearchParams();
+      params.set('select', 'id,title,slug,excerpt,cover_image_url,cover_alt,category,published_at,reading_time');
+      params.set('status', 'in.(published,scheduled)');
+      params.set('published_at', 'lte.' + now);
+      params.set('order', 'published_at.desc');
+      params.set('limit', String(PAGE_SIZE + 1));
+      params.set('offset', String((page - 1) * PAGE_SIZE));
+      if (category) params.set('category', 'eq.' + category);
+      posts = await sbGet(params.toString());
+      if (!Array.isArray(posts)) posts = [];
+      posts = posts.map(function (post) {
+        if (post) post.title = displayTitle(post.title);
+        return post;
+      });
+
+      var categoryParams = new URLSearchParams();
+      categoryParams.set('select', 'category');
+      categoryParams.set('status', 'in.(published,scheduled)');
+      categoryParams.set('published_at', 'lte.' + now);
+      categoryParams.set('order', 'category.asc');
+      var rows = await sbGet(categoryParams.toString());
+      var seen = {};
+      (Array.isArray(rows) ? rows : []).forEach(function (row) {
+        if (row && row.category && !seen[row.category]) {
+          seen[row.category] = true;
+          categories.push(row.category);
+        }
+      });
+    } catch (err) {
+      console.error('[blog] Failed to load posts:', err && err.stack ? err.stack : err);
+      failed = true;
+    }
+
+    try {
+      var identityParams = new URLSearchParams();
+      identityParams.set('select', 'key,value');
+      identityParams.set('key', 'in.(blog_name,blog_tagline,blog_about)');
+      var identityRows = await sbGetTable('site_content', identityParams.toString());
+      (Array.isArray(identityRows) ? identityRows : []).forEach(function (row) {
+        if (row && identity[row.key] != null && String(row.value || '').trim()) {
+          identity[row.key] = String(row.value).trim();
+        }
+      });
+    } catch (err) {
+      console.error('[blog] Failed to load blog identity:', err && err.stack ? err.stack : err);
+      /* keep the default blog identity */
+    }
 
   var blogName = identity.blog_name || BLOG_IDENTITY_DEFAULTS.name;
   var blogTagline = identity.blog_tagline || BLOG_IDENTITY_DEFAULTS.tagline;
@@ -186,16 +189,32 @@ module.exports = async function handler(req, res) {
     '</main>'
   ].join('');
 
-  res.statusCode = 200;
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate=300');
-  res.end(renderPage({
-    title: pageTitle,
-    description: description,
-    canonical: canonical,
-    ogType: 'website',
-    jsonLd: jsonLd,
-    active: 'blog',
-    body: body
-  }));
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate=300');
+    res.end(renderPage({
+      title: pageTitle,
+      description: description,
+      canonical: canonical,
+      ogType: 'website',
+      jsonLd: jsonLd,
+      active: 'blog',
+      body: body
+    }));
+  } catch (err) {
+    console.error('[blog] Unhandled error:', err && err.stack ? err.stack : err);
+    try {
+      var site = getSiteUrl();
+      var body = '<main id="main" class="wrap"><section class="error-page"><p class="eyebrow">Error</p><h1>Blog unavailable</h1><p>We could not load the blog right now. Please try again shortly.</p><a class="btn" href="/">Go home</a></section></main>';
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(renderPage({ title: 'Blog unavailable | Sachin Moun', description: 'The blog is temporarily unavailable.', canonical: site + '/blog', noindex: true, active: 'blog', body: body }));
+    } catch (inner) {
+      console.error('[blog] Failed to render error page:', inner && inner.stack ? inner.stack : inner);
+      res.statusCode = 500;
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.end('Blog unavailable');
+    }
+  }
 };
