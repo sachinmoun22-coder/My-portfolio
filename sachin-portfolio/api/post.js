@@ -1,14 +1,36 @@
-const { marked } = require('marked');
 const sanitizeHtml = require('sanitize-html');
 const {
   esc, absoluteUrl, formatDate, readingTime, renderPage, sbGet, getSiteUrl, truncate, displayTitle
 } = require('./_layout');
 
 const ALLOWED_TAGS = ['h2', 'h3', 'h4', 'p', 'ul', 'ol', 'li', 'blockquote', 'pre', 'code', 'strong', 'em', 'a', 'img', 'hr'];
+let _parseMarkdown;
 
-function cleanContent(markdown) {
-  var html = marked.parse(String(markdown || ''), { gfm: true, breaks: false });
-  return sanitizeHtml(html, {
+async function parseMarkdown(markdown) {
+  if (!_parseMarkdown) {
+    try {
+      const mod = require('marked');
+      const api = mod.marked || mod;
+      _parseMarkdown = function (src, opt) { return api.parse(src, opt); };
+    } catch (err) {
+      const mod = await import('marked');
+      const api = mod.marked || mod.default || mod;
+      _parseMarkdown = function (src, opt) { return api.parse(src, opt); };
+    }
+  }
+  return _parseMarkdown(String(markdown || ''), { gfm: true, breaks: false });
+}
+
+async function cleanContent(markdown) {
+  let html = '';
+  try {
+    html = await parseMarkdown(markdown);
+  } catch (err) {
+    console.error('Markdown parse failed:', err);
+    const fallback = esc(String(markdown || '')).replace(/\n+/g, '</p><p>');
+    return fallback ? '<p>' + fallback + '</p>' : '';
+  }
+  return sanitizeHtml(String(html || ''), {
     allowedTags: ALLOWED_TAGS,
     allowedAttributes: {
       a: ['href', 'title', 'rel', 'target'],
@@ -168,7 +190,7 @@ module.exports = async function handler(req, res) {
   var ogImage = post.cover_image_url ? absoluteUrl(post.cover_image_url, site) : site + '/og-image.png';
   var author = post.author ? String(post.author) : 'Sachin Moun';
   var category = post.category ? String(post.category) : '';
-  var contentHtml = cleanContent(post.content);
+  var contentHtml = await cleanContent(post.content);
   var tags = tagList(post.tags);
   var faqs = cleanFaq(post.faq);
 
