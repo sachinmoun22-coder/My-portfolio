@@ -70,14 +70,15 @@ export function Toasts({ items }) {
 
 export function Modal({ title, onClose, children }) {
   useEffect(() => {
+    if (!onClose) return
     const onKey = e => { if (e.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
   return (
-    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={title}>
+    <div className="modal-overlay" role="dialog" aria-modal="true" aria-label={title || 'Dialog'} onMouseDown={e => { if (e.target === e.currentTarget) onClose?.() }}>
       <div className="modal-overlay-backdrop" onClick={onClose}/>
-      <div className="modal">
+      <div className="modal" onMouseDown={e => e.stopPropagation()}>
         <div className="modal-header">
           <h3>{title}</h3>
           <button type="button" onClick={onClose} aria-label="Close" className="icon-button"><X className="icon-18"/></button>
@@ -88,13 +89,16 @@ export function Modal({ title, onClose, children }) {
   )
 }
 
-export function Confirm({ text, onCancel, onConfirm, busy }) {
+export function Confirm({ open = true, title = 'Confirm delete', text, message, confirmLabel = 'Delete', danger = true, onCancel, onConfirm, busy }) {
+  if (!open) return null
+  const body = message ?? text
+  const handleClose = () => { if (!busy) onCancel?.() }
   return (
-    <Modal title="Confirm delete" onClose={onCancel}>
-      <p className="settings-note">{text}</p>
+    <Modal title={title} onClose={handleClose}>
+      {body && <p className="settings-note">{body}</p>}
       <div className="form-actions">
-        <button type="button" onClick={onCancel} className="button secondary">Cancel</button>
-        <button type="button" disabled={busy} onClick={onConfirm} className="button danger">{busy ? 'Deleting...' : 'Delete'}</button>
+        <button type="button" onClick={handleClose} className="button secondary" disabled={busy}>Cancel</button>
+        <button type="button" disabled={busy} onClick={onConfirm} className={`button ${danger ? 'danger' : ''}`}>{busy ? 'Deleting...' : confirmLabel}</button>
       </div>
     </Modal>
   )

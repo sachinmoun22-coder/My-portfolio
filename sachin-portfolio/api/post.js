@@ -296,9 +296,11 @@ module.exports = async function handler(req, res) {
     }
     related = related.slice(0, 3).map(function (item) { if (item) item.title = displayTitle(item.title); return item; });
 
-    var cover = post.cover_image_url
-      ? '<figure class="post-cover"><img src="' + esc(post.cover_image_url) + '" alt="' + esc(post.cover_alt || post.title) + '" loading="eager" decoding="async"></figure>'
-      : '';
+    var coverAlt = post.cover_alt || post.title || 'Blog post cover';
+  var fallbackLabel = (post.category || 'Blog');
+  var cover = post.cover_image_url
+    ? '<figure class="post-cover"><img src="' + esc(post.cover_image_url) + '" alt="' + esc(coverAlt) + '" loading="eager" decoding="async" fetchpriority="high" width="1200" height="630" onerror="this.style.display=\'none\';var f=this.nextElementSibling;if(f)f.style.display=\'grid\';"><span class="post-cover-fallback post-cover-fallback-hero post-cover-fallback-hidden" aria-hidden="true"><span class="post-cover-fallback-inner">' + esc(fallbackLabel) + '</span></span></figure>'
+    : '<figure class="post-cover"><span class="post-cover-fallback post-cover-fallback-hero" aria-hidden="true"><span class="post-cover-fallback-inner">' + esc(fallbackLabel) + '</span></span></figure>';
 
     var metaLine = [
       '<div class="post-meta post-meta-line">',

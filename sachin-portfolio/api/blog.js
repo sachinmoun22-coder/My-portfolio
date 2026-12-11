@@ -16,15 +16,17 @@ function pageHref(page, category) {
   return '/blog' + (query ? '?' + query : '');
 }
 
-function card(post) {
+function card(post, blogName) {
   var slug = encodeURIComponent(String(post.slug || ''));
   var href = '/blog/' + slug;
   var cover = post.cover_image_url ? String(post.cover_image_url) : '';
   var alt = post.cover_alt || post.title || 'Blog post cover';
   var category = post.category ? String(post.category) : '';
+  var fallbackLabel = (blogName || category || 'Blog');
+  var fallback = '<span class="post-cover-fallback" aria-hidden="true"><span class="post-cover-fallback-inner">' + esc(fallbackLabel) + '</span></span>';
   var coverHtml = cover
-    ? '<img src="' + esc(cover) + '" alt="' + esc(alt) + '" loading="lazy" decoding="async">'
-    : '<span class="post-cover-fallback" aria-hidden="true">' + esc((category || 'Blog').slice(0, 1)) + '</span>';
+    ? '<img src="' + esc(cover) + '" alt="' + esc(alt) + '" loading="lazy" decoding="async" width="1200" height="630" onerror="this.style.display=\'none\';var f=this.nextElementSibling;if(f)f.style.display=\'grid\';">' + '<span class="post-cover-fallback post-cover-fallback-hidden" aria-hidden="true"><span class="post-cover-fallback-inner">' + esc(fallbackLabel) + '</span></span>'
+    : fallback;
 
   return [
     '<article class="post-card">',
@@ -134,7 +136,7 @@ module.exports = async function handler(req, res) {
 
   var list = '';
   if (posts.length) {
-    list = '<div class="post-grid">' + posts.map(card).join('') + '</div>';
+    list = '<div class="post-grid">' + posts.map(function (p) { return card(p, blogName); }).join('') + '</div>';
   } else if (failed) {
     list = '<div class="empty-state"><p>We could not load posts right now. Please try again shortly.</p></div>';
   } else {

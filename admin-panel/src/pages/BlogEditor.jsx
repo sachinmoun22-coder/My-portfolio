@@ -45,7 +45,7 @@ import {
   slugHasKeyword,
   slugify
 } from '../lib/blogRules'
-import { BLOG_CATEGORIES } from '../config/blogCategories'
+import { BLOG_CATEGORIES, mergeCategories, slugifyCategory } from '../config/blogCategories'
 
 const SITE_URL = (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '')
 const MAX_SOURCE_BYTES = 15 * 1024 * 1024
@@ -318,6 +318,7 @@ export default function BlogEditor({ id, notify }) {
   const [notFound, setNotFound] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [categoryOptions, setCategoryOptions] = useState(BLOG_CATEGORIES)
   const [slugError, setSlugError] = useState('')
   const [mode, setMode] = useState('write')
   const [slugTouched, setSlugTouched] = useState(false)
@@ -528,24 +529,40 @@ export default function BlogEditor({ id, notify }) {
 
   useEffect(() => {
     let active = true
-    supabase.from('blog_posts').select('id,title,slug,tags,status,published_at,noindex').then(({ data }) => {
+    supabase.from('blog_posts').select('id,title,slug,tags,status,published_at,noindex,category').then(({ data }) => {
       if (!active || !data) return
       const tags = new Set()
       const live = []
       const candidates = []
+      const cats = []
       const now = Date.now()
       data.forEach(row => {
         (Array.isArray(row.tags) ? row.tags : []).forEach(tag => { if (tag) tags.add(String(tag).toLowerCase()) })
         const isLive = (row.status === 'published' || row.status === 'scheduled') && (!row.published_at || new Date(row.published_at).getTime() <= now)
         if (isLive && row.slug) live.push(row.slug)
         if (isLive && row.slug && row.title && row.id !== id) candidates.push({ title: row.title, slug: row.slug })
+        if (row.category) cats.push(row.category)
       })
       setTagOptions([...tags].sort())
       setPublishedSlugs(live)
       setCandidatePosts(candidates.slice(0, 30))
+      setCategoryOptions(prev => mergeCategories(prev, cats))
     }).catch(() => {})
     return () => { active = false }
   }, [id])
+
+  useEffect(() => {
+    let active = true
+    supabase.from('blog_categories').select('name').order('name', { ascending: true }).then(({ data, error }) => {
+      if (!active) return
+      if (!error && data) setCategoryOptions(prev => mergeCategories(data, prev))
+    }).catch(() => {})
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    if (form.category) setCategoryOptions(prev => mergeCategories(prev, [form.category]))
+  }, [form.category])
 
   useEffect(() => {
     if (!briefMissing.length) return
@@ -773,6 +790,35 @@ export default function BlogEditor({ id, notify }) {
   }
 
   const removeTag = tag => setForm(current => ({ ...current, tags: current.tags.filter(item => item !== tag) }))
+
+  const addNewCategory = async () => {
+    const name = window.prompt('New category name')
+    if (!name) return
+    const clean = name.trim()
+    if (!clean) return
+    const slug = slugifyCategory(clean) || `category-${Date.now().toString(36)}`
+    const { data, error } = await supabase.from('blog_categories').insert({ name: clean, slug }).select('name').single()
+    if (error) {
+      if (/duplicate|unique/i.test(error.message || '')) {
+        setCategoryOptions(prev => mergeCategories(prev, [clean]))
+        update('category', clean)
+        notify('Category selected')
+        return
+      }
+      if (/does not exist|relation/i.test(error.message || '')) {
+        setCategoryOptions(prev => mergeCategories(prev, [clean]))
+        update('category', clean)
+        notify('Category added locally. Run supabase-auto-blog-v2.sql to save categories in DB.', 'error')
+        return
+      }
+      notify(error.message || 'Could not create category', 'error')
+      return
+    }
+    const saved = data?.name || clean
+    setCategoryOptions(prev => mergeCategories(prev, [saved]))
+    update('category', saved)
+    notify('Category created')
+  }
 
   const addFact = () => setForm(current => ({ ...current, facts: [...current.facts, { text: '', checked: false }] }))
   const updateFact = (index, patch) => setForm(current => ({
@@ -2360,10 +2406,14 @@ export default function BlogEditor({ id, notify }) {
               hint="Choose exactly one category."
               action={<AiButton onClick={() => regenerateField('category')} busy={aiTask === 'field:category'} disabled={!!aiTask} label="Regenerate" icon="refresh"/>}
             >
-              <Select id="blog-category" value={form.category} onChange={e => update('category', e.target.value)}>
-                <option value="">Select a category</option>
-                {BLOG_CATEGORIES.map(category => <option key={category} value={category}>{category}</option>)}
-              </Select>
+              <div className="auto-inline-row">
+                <Select id="blog-category" value={form.category} onChange={e => { if (e.target.value === '__new__') { addNewCategory(); return } update('category', e.target.value) }}>
+                  <option value="">Select a category</option>
+                  {categoryOptions.map(category => <option key={category} value={category}>{category}</option>)}
+                  <option value="__new__">+ New category…</option>
+                </Select>
+                <button type="button" className="button ghost small" onClick={addNewCategory}>+ New</button>
+              </div>
             </Field>
           </FormCard>
 
