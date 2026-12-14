@@ -56,7 +56,7 @@ module.exports = async function handler(req, res) {
 
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Cache-Control', 's-maxage=60, stale-while-revalidate=300');
+    res.setHeader('Cache-Control', 's-maxage=0, stale-while-revalidate=60');
     res.end(xml);
   } catch (err) {
     console.error('[sitemap] Unhandled error:', err && err.stack ? err.stack : err);

@@ -253,7 +253,30 @@ module.exports = async function handler(req, res) {
       return;
     }
 
-    if (!post) { notFound(res, site); return; }
+    if (!post) {
+      try {
+        var rp = new URLSearchParams();
+        rp.set('select', 'post_id,old_slug,blog_posts(slug,status,published_at,noindex)');
+        rp.set('old_slug', 'eq.' + slug.toLowerCase());
+        rp.set('limit', '1');
+        var rrows = await sbGetTable('blog_slug_redirects', rp.toString());
+        var redir = Array.isArray(rrows) && rrows[0];
+        var target = redir && redir.blog_posts;
+        var targetSlug = target && target.slug ? String(target.slug) : '';
+        var live = target && (target.status === 'published' || target.status === 'scheduled') && (!target.published_at || new Date(target.published_at).getTime() <= Date.now());
+        if (targetSlug && live) {
+          res.statusCode = 301;
+          res.setHeader('Location', site + '/blog/' + encodeURIComponent(targetSlug));
+          res.setHeader('Cache-Control', 's-maxage=0, stale-while-revalidate=60');
+          res.end();
+          return;
+        }
+      } catch (rerr) {
+        console.error('[post] Redirect lookup failed:', rerr && rerr.stack ? rerr.stack : rerr);
+      }
+      notFound(res, site);
+      return;
+    }
 
     post.title = displayTitle(post.title);
     var postSlug = String(post.slug || slug);

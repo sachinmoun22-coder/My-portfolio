@@ -9,27 +9,27 @@
   "headers": [
     {
       "source": "/blog",
-      "headers": [{ "key": "Cache-Control", "value": "s-maxage=60, stale-while-revalidate=300" }]
+      "headers": [{ "key": "Cache-Control", "value": "s-maxage=0, stale-while-revalidate=60" }]
     },
     {
       "source": "/blog/:slug",
-      "headers": [{ "key": "Cache-Control", "value": "s-maxage=60, stale-while-revalidate=300" }]
+      "headers": [{ "key": "Cache-Control", "value": "s-maxage=0, stale-while-revalidate=60" }]
     },
     {
       "source": "/sitemap.xml",
-      "headers": [{ "key": "Cache-Control", "value": "s-maxage=60, stale-while-revalidate=300" }]
+      "headers": [{ "key": "Cache-Control", "value": "s-maxage=0, stale-while-revalidate=60" }]
     },
     {
       "source": "/api/blog",
-      "headers": [{ "key": "Cache-Control", "value": "s-maxage=60, stale-while-revalidate=300" }]
+      "headers": [{ "key": "Cache-Control", "value": "s-maxage=0, stale-while-revalidate=60" }]
     },
     {
       "source": "/api/post",
-      "headers": [{ "key": "Cache-Control", "value": "s-maxage=60, stale-while-revalidate=300" }]
+      "headers": [{ "key": "Cache-Control", "value": "s-maxage=0, stale-while-revalidate=60" }]
     },
     {
       "source": "/api/sitemap",
-      "headers": [{ "key": "Cache-Control", "value": "s-maxage=60, stale-while-revalidate=300" }]
+      "headers": [{ "key": "Cache-Control", "value": "s-maxage=0, stale-while-revalidate=60" }]
     }
   ]
 }

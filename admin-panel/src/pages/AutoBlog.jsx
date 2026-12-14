@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ExternalLink, Play, Plus, RefreshCw, RotateCcw, Trash2, Upload, X } from 'lucide-react'
+import { AlertTriangle, ExternalLink, Eye, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Unlock, Upload, X } from 'lucide-react'
+import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 import { supabase } from '../supabase'
 import { Confirm, EmptyState, ErrorBanner, Spinner } from '../components/ui'
 import { Field, FormCard, FormGrid, Input, Select, StickyActions, Textarea } from '../components/Form'
 import { BLOG_CATEGORIES, mergeCategories, slugifyCategory } from '../config/blogCategories'
+import { metaTitleFrom, readingTime, slugify } from '../lib/blogRules'
 
 const SITE_URL = (import.meta.env.VITE_SITE_URL || '').replace(/\/+$/, '')
 const IST_TZ = 'Asia/Kolkata'
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
+const REVISION_LIMIT = 5
+const POST_STATUSES = ['published', 'draft', 'archived', 'scheduled']
 
 const DEFAULT_IDENTITY = {
   blog_name: 'AI Marketing Notes by Sachin Moun',
@@ -35,8 +40,6 @@ const DEFAULT_SETTINGS = {
   last_run_at: null,
   running: false
 }
-
-function pad(n) { return String(n).padStart(2, '0') }
 
 function formatDateTime(value) {
   if (!value) return '—'
@@ -188,6 +191,144 @@ function isValidHttpUrl(value) {
   }
 }
 
+function isHttpsUrl(value) {
+  try { return new URL(value).protocol === 'https:' } catch { return false }
+}
+
+function asText(value) { return String(value ?? '') }
+
+function cleanFaqItems(items) {
+  if (!Array.isArray(items)) return []
+  return items.map(item => ({ q: asText(item?.q).trim(), a: asText(item?.a).trim() })).filter(item => item.q || item.a)
+}
+
+function cleanTags(value) {
+  const raw = Array.isArray(value) ? value : asText(value).split(',')
+  const seen = new Set()
+  const tags = []
+  raw.forEach(item => {
+    const tag = asText(item).trim().toLowerCase().replace(/\s+/g, ' ')
+    if (!tag || seen.has(tag)) return
+    seen.add(tag)
+    tags.push(tag)
+  })
+  return tags
+}
+
+function normalizePost(row) {
+  return {
+    id: row.id,
+    title: asText(row.title),
+    slug: asText(row.slug),
+    excerpt: asText(row.excerpt),
+    focus_keyword: asText(row.focus_keyword),
+    seo_title: asText(row.seo_title),
+    seo_description: asText(row.seo_description),
+    category: asText(row.category),
+    tags: cleanTags(row.tags),
+    target_reader: asText(row.target_reader),
+    cover_image_url: asText(row.cover_image_url),
+    cover_alt: asText(row.cover_alt),
+    content: asText(row.content),
+    faq: cleanFaqItems(row.faq),
+    noindex: !!row.noindex,
+    status: asText(row.status) || 'draft',
+    published_at: row.published_at || '',
+    created_at: row.created_at || null,
+    updated_at: row.updated_at || null,
+    author: asText(row.author) || 'Sachin Moun',
+    reading_time: Number(row.reading_time) || 1
+  }
+}
+
+function postSnapshot(form) {
+  return {
+    title: form.title,
+    slug: form.slug,
+    excerpt: form.excerpt,
+    focus_keyword: form.focus_keyword,
+    seo_title: form.seo_title,
+    seo_description: form.seo_description,
+    category: form.category,
+    tags: cleanTags(form.tags),
+    target_reader: form.target_reader,
+    cover_image_url: form.cover_image_url,
+    cover_alt: form.cover_alt,
+    content: form.content,
+    faq: cleanFaqItems(form.faq),
+    noindex: !!form.noindex,
+    status: form.status,
+    published_at: form.published_at || null,
+    author: form.author || 'Sachin Moun',
+    reading_time: Number(form.reading_time) || 1
+  }
+}
+
+function missingPostWarnings(form) {
+  const warnings = []
+  if (!asText(form.cover_image_url).trim()) warnings.push('No image')
+  if (!asText(form.focus_keyword).trim()) warnings.push('No focus keyword')
+  if (!asText(form.category).trim()) warnings.push('No category')
+  if (cleanTags(form.tags).length === 0) warnings.push('No tags')
+  if (!asText(form.cover_alt).trim()) warnings.push('No alt text')
+  if (!asText(form.seo_description).trim()) warnings.push('No meta description')
+  return warnings
+}
+
+function postDisplayDate(value) {
+  if (!value) return '—'
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return '—'
+  return new Intl.DateTimeFormat('en-IN', { timeZone: IST_TZ, month: 'short', day: 'numeric', year: 'numeric' }).format(d)
+}
+
+function toLocalInput(value) {
+  if (!value) return ''
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ''
+  const p = partsInIst(d)
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`
+}
+
+function localInputToIso(value) {
+  if (!value) return null
+  const [dateStr, timeStr] = value.split('T')
+  return istLocalToUtcIso(dateStr, timeStr)
+}
+
+async function invokeAI(body) {
+  const { data, error } = await supabase.functions.invoke('ai-generate', { body })
+  if (error) {
+    let message = ''
+    try { const payload = await error?.context?.json?.(); message = payload?.error || payload?.message || '' } catch { /* ignore */ }
+    throw new Error(message || error.message || 'AI request failed')
+  }
+  if (!data || data.ok !== true) throw new Error(data?.error || 'AI request failed')
+  return data.data || {}
+}
+
+function postValidation(form) {
+  const warnings = []
+  const errors = []
+  const title = asText(form.title).trim()
+  const meta = asText(form.seo_description).trim()
+  const excerpt = asText(form.excerpt).trim()
+  const tags = cleanTags(form.tags)
+  const category = asText(form.category).trim()
+  const image = asText(form.cover_image_url).trim()
+  if (!title) errors.push('Title is required.')
+  if (!asText(form.slug).trim()) errors.push('Slug is required.')
+  if (image && !isHttpsUrl(image)) errors.push('Image URL must be https.')
+  if (title && (title.length < 40 || title.length > 65)) warnings.push(`Title is ${title.length} chars (SEO target 40-65).`)
+  if (meta && (meta.length < 140 || meta.length > 160)) warnings.push(`Meta description is ${meta.length} chars (SEO target 140-160).`)
+  if (excerpt.length > 200) warnings.push(`Excerpt is ${excerpt.length} chars (max 200).`)
+  if (tags.length > 0 && (tags.length < 3 || tags.length > 6)) warnings.push(`Tags count is ${tags.length} (SEO target 3-6).`)
+  if (!category) warnings.push('Category is missing.')
+  if (category && !category.trim()) warnings.push('Category is missing.')
+  return { warnings, errors }
+}
+
+
 export default function AutoBlog({ notify }) {
   const [identity, setIdentity] = useState(DEFAULT_IDENTITY)
   const [identityBase, setIdentityBase] = useState(DEFAULT_IDENTITY)
@@ -202,14 +343,33 @@ export default function AutoBlog({ notify }) {
   const [newImageUrl, setNewImageUrl] = useState('')
   const [newImageAlt, setNewImageAlt] = useState('')
   const [newTargetReader, setNewTargetReader] = useState('')
-  const [loading, setLoading] = useState(true)
+  const [, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [identityTick, setIdentityTick] = useState(0)
-  const [settingsTick, setSettingsTick] = useState(0)
+  const [, setSettingsTick] = useState(0)
   const [confirmTopic, setConfirmTopic] = useState(null)
   const [drafts, setDrafts] = useState({})
   const imageInputs = useRef({})
+
+  const [posts, setPosts] = useState([])
+  const [postsLoading, setPostsLoading] = useState(true)
+  const [postQuery, setPostQuery] = useState('')
+  const [postStatusFilter, setPostStatusFilter] = useState('all')
+  const [missingOnly, setMissingOnly] = useState(false)
+  const [editorOpen, setEditorOpen] = useState(false)
+  const [editor, setEditor] = useState(null)
+  const [editorBase, setEditorBase] = useState(null)
+  const [editorOriginalSlug, setEditorOriginalSlug] = useState('')
+  const [editorSlugUnlocked, setEditorSlugUnlocked] = useState(false)
+  const [editorBusy, setEditorBusy] = useState('')
+  const [editorNotice, setEditorNotice] = useState('')
+  const [editorTab, setEditorTab] = useState('write')
+  const [aiPreview, setAiPreview] = useState(null)
+  const [revisions, setRevisions] = useState([])
+  const [confirmDeletePost, setConfirmDeletePost] = useState(null)
+  const [confirmCloseEditor, setConfirmCloseEditor] = useState(false)
+  const editorImageRef = useRef(null)
 
   const load = async (showSpinner = true) => {
     if (showSpinner) setLoading(true)
@@ -274,7 +434,21 @@ export default function AutoBlog({ notify }) {
     }
   }
 
-  useEffect(() => { load() }, [])
+  const loadPosts = async (showSpinner = true) => {
+    if (showSpinner) setPostsLoading(true)
+    try {
+      const { data, error: e } = await supabase.from('blog_posts').select('*').order('updated_at', { ascending: false, nullsFirst: false }).order('created_at', { ascending: false })
+      if (e) throw e
+      setPosts((data || []).map(normalizePost))
+    } catch (err) {
+      console.error('Posts load failed:', err)
+      notify(err.message || 'Could not load posts', 'error')
+    } finally {
+      if (showSpinner) setPostsLoading(false)
+    }
+  }
+
+  useEffect(() => { load(); loadPosts() }, [])
 
   const identityDirty = useMemo(
     () => IDENTITY_KEYS.some(key => (identity[key] || '') !== (identityBase[key] || '')),
@@ -361,114 +535,44 @@ export default function AutoBlog({ notify }) {
         target_reader: patch.target_reader || '',
         default_category: patch.default_category || ''
       })
-      setSettingsTick(tick => tick + 1)
+      setSettingsTick(t => t + 1)
       notify('Automation settings saved')
     } catch (err) {
-      notify(err.message || 'Could not save automation settings', 'error')
+      notify(err.message || 'Could not save settings', 'error')
     } finally {
       setBusy('')
     }
   }
 
-  const startRun = async () => {
-    setBusy('run')
-    try {
-      const result = await runAutoBlog()
-      if (result.skipped === 'no_topics') notify('No queued topics. Add a topic first.', 'error')
-      else if (result.skipped === 'not_due') notify('No topic is due yet. Check the schedule.', 'error')
-      else if (result.skipped) notify(`Skipped: ${result.skipped}`)
-      else notify(`Published: ${result.data?.title || 'new post'}`)
-      await load(false)
-    } catch (err) {
-      notify(err.message || 'Could not run Auto Blog', 'error')
-      await load(false)
-    } finally {
-      setBusy('')
-    }
-  }
-
-  const createCategory = async (name) => {
-    const clean = String(name || '').trim()
-    if (!clean) return null
-    const slug = slugifyCategory(clean) || `category-${Date.now().toString(36)}`
-    const existing = categories.find(c => c.toLowerCase() === clean.toLowerCase())
-    if (existing) return existing
-    const { data, error } = await supabase.from('blog_categories').insert({ name: clean, slug }).select('name').single()
-    if (error) {
-      if (/duplicate|unique/i.test(error.message || '')) {
-        setCategories(prev => mergeCategories(prev, [clean]))
-        return clean
-      }
-      if (/does not exist|relation/i.test(error.message || '')) {
-        notify('Run supabase-auto-blog-v2.sql to enable custom categories.', 'error')
-        return null
-      }
-      throw error
-    }
-    const saved = data?.name || clean
-    setCategories(prev => mergeCategories(prev, [saved]))
-    return saved
-  }
-
-  const askNewCategory = async (onPick) => {
-    const name = window.prompt('New category name')
-    if (!name) return
-    try {
-      const created = await createCategory(name)
-      if (created && onPick) onPick(created)
-    } catch (err) {
-      notify(err.message || 'Could not create category', 'error')
-    }
-  }
-
-  const addTopic = async event => {
-    event.preventDefault()
+  const addTopic = async (e) => {
+    e.preventDefault()
     const topic = newTopic.trim()
     if (!topic) return
-    let category = newCategory
-    if (category === 'default') category = null
-    if (category === '__new__') {
-      notify('Pick or create a category first.', 'error')
-      return
-    }
-    const mode = settings.schedule_mode || 'interval'
-    let scheduled_at = null
     if (mode === 'exact') {
-      if (!newScheduledAt.date || !newScheduledAt.time) {
-        notify('Pick an exact date and time (IST) for this topic.', 'error')
-        return
-      }
-      scheduled_at = istLocalToUtcIso(newScheduledAt.date, newScheduledAt.time)
-      if (isPastIst(newScheduledAt.date, newScheduledAt.time)) {
-        notify('That time is in the past (IST). Pick a future time or leave it for later.', 'error')
-        return
-      }
+      if (!newScheduledAt.date || !newScheduledAt.time) { notify('Pick a publish date and time (IST) for this topic.', 'error'); return }
+      if (isPastIst(newScheduledAt.date, newScheduledAt.time)) { notify('That time is in the past (IST).', 'error'); return }
     }
-    let image_url = (newImageUrl || '').trim() || null
-    if (image_url && !isValidHttpUrl(image_url)) {
-      notify('Image URL must be a valid http(s) URL.', 'error')
-      return
-    }
+    if (newImageUrl.trim() && !isValidHttpUrl(newImageUrl.trim())) { notify('Image URL must be a valid http(s) URL.', 'error'); return }
     setBusy('topic')
     try {
       const payload = {
         topic,
         status: 'queued',
-        category,
-        scheduled_at,
-        image_url,
-        image_alt: (newImageAlt || '').trim() || null,
-        target_reader: (newTargetReader || '').trim() || null
+        category: newCategory === 'default' || newCategory === 'ai' ? null : newCategory,
+        target_reader: newTargetReader.trim() || null,
+        image_url: newImageUrl.trim() || null,
+        image_alt: newImageAlt.trim() || null,
+        scheduled_at: mode === 'exact' ? istLocalToUtcIso(newScheduledAt.date, newScheduledAt.time) : null
       }
       const { error: insertError } = await supabase.from('blog_topics').insert(payload)
       if (insertError) throw insertError
       setNewTopic('')
       setNewCategory('default')
-      setNewScheduledAt({ date: '', time: '' })
+      setNewTargetReader('')
       setNewImageUrl('')
       setNewImageAlt('')
-      setNewTargetReader('')
-      notify('Topic added to the queue')
+      setNewScheduledAt({ date: '', time: '' })
+      notify('Topic added')
       await load(false)
     } catch (err) {
       notify(err.message || 'Could not add topic', 'error')
@@ -477,13 +581,84 @@ export default function AutoBlog({ notify }) {
     }
   }
 
-  const patchTopic = async (id, patch, busyKey = id) => {
+  const askNewCategory = async (onPick) => {
+    const name = window.prompt('New category name')
+    if (!name) return
+    const clean = name.trim()
+    if (!clean) return
+    const slug = slugifyCategory(clean) || `category-${Date.now().toString(36)}`
+    const { data, error } = await supabase.from('blog_categories').insert({ name: clean, slug }).select('name').single()
+    if (error) {
+      if (/duplicate|unique/i.test(error.message || '')) {
+        setCategories(prev => mergeCategories(prev, [clean]))
+        onPick(clean)
+        return
+      }
+      if (/does not exist|relation/i.test(error.message || '')) {
+        setCategories(prev => mergeCategories(prev, [clean]))
+        onPick(clean)
+        notify('Category added locally. Run supabase-blog-edit.sql to save categories in DB.', 'error')
+        return
+      }
+      notify(error.message || 'Could not create category', 'error')
+      return
+    }
+    const saved = data?.name || clean
+    setCategories(prev => mergeCategories(prev, [saved]))
+    onPick(saved)
+    notify('Category created')
+  }
+
+  const startRun = async () => {
+    setBusy('run')
+    try {
+      const result = await runAutoBlog()
+      notify(result.message || 'Auto Blog run finished')
+      await Promise.all([load(false), loadPosts(false)])
+    } catch (err) {
+      notify(err.message || 'Run failed', 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const retryTopic = async (topic) => {
+    setBusy(`retry-${topic.id}`)
+    try {
+      const { error } = await supabase.from('blog_topics').update({ status: 'queued', error: null, updated_at: new Date().toISOString() }).eq('id', topic.id)
+      if (error) throw error
+      notify('Topic queued again')
+      await load(false)
+    } catch (err) {
+      notify(err.message || 'Could not retry topic', 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const removeTopic = async () => {
+    if (!confirmTopic) return
+    setBusy('delete')
+    try {
+      const { error } = await supabase.from('blog_topics').delete().eq('id', confirmTopic.id)
+      if (error) throw error
+      notify('Topic removed')
+      setConfirmTopic(null)
+      await load(false)
+    } catch (err) {
+      notify(err.message || 'Could not remove topic', 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+  const closeConfirm = () => { if (busy !== 'delete') setConfirmTopic(null) }
+
+  const patchTopic = async (id, patch, busyKey) => {
     setBusy(busyKey)
     try {
-      const { error: updateError } = await supabase.from('blog_topics').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id)
-      if (updateError) throw updateError
-      setTopics(current => current.map(row => row.id === id ? { ...row, ...patch } : row))
-      setDrafts(current => ({ ...current, [id]: { ...(current[id] || {}), ...patch } }))
+      const { error } = await supabase.from('blog_topics').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id)
+      if (error) throw error
+      await load(false)
       return true
     } catch (err) {
       notify(err.message || 'Could not update topic', 'error')
@@ -493,39 +668,10 @@ export default function AutoBlog({ notify }) {
     }
   }
 
-  const retryTopic = async topic => {
-    await patchTopic(topic.id, { status: 'queued', error: null, published_at: null }, `retry-${topic.id}`)
-    notify('Topic queued again')
-    await load(false)
-  }
-
-  const closeConfirm = () => { if (busy === 'delete') return; setConfirmTopic(null) }
-
-  const removeTopic = async () => {
-    if (!confirmTopic) return
-    setBusy('delete')
-    try {
-      const { error: deleteError } = await supabase.from('blog_topics').delete().eq('id', confirmTopic.id)
-      if (deleteError) throw deleteError
-      setConfirmTopic(null)
-      notify('Topic removed')
-      await load(false)
-    } catch (err) {
-      notify(err.message || 'Could not remove topic', 'error')
-      setConfirmTopic(null)
-    } finally {
-      setBusy('')
-    }
-  }
-
   const updateTopicCategory = async (topic, value) => {
-    if (value === '__new__') {
-      await askNewCategory(async (created) => { await patchTopic(topic.id, { category: created }, `cat-${topic.id}`) })
-      return
-    }
+    if (value === '__new__') { await askNewCategory(async (created) => { await patchTopic(topic.id, { category: created }, `cat-${topic.id}`) }); return }
     await patchTopic(topic.id, { category: value === 'default' ? null : value }, `cat-${topic.id}`)
   }
-
   const uploadForTopic = async (topic, file) => {
     if (!file) return
     setBusy(`img-${topic.id}`)
@@ -533,64 +679,368 @@ export default function AutoBlog({ notify }) {
       const url = await uploadTopicImage(file)
       await patchTopic(topic.id, { image_url: url }, `img-${topic.id}-save`)
       notify('Image uploaded')
-    } catch (err) {
-      notify(err.message || 'Could not upload image', 'error')
-    } finally {
-      if (imageInputs.current[topic.id]) imageInputs.current[topic.id].value = ''
-      setBusy('')
-    }
+    } catch (err) { notify(err.message || 'Could not upload image', 'error') }
+    finally { if (imageInputs.current[topic.id]) imageInputs.current[topic.id].value = ''; setBusy('') }
   }
-
   const saveTopicImageUrl = async (topic) => {
     const raw = ((drafts[topic.id]?.image_url ?? topic.image_url) || '').trim()
-    if (raw && !isValidHttpUrl(raw)) {
-      notify('Image URL must be a valid http(s) URL.', 'error')
-      return
-    }
+    if (raw && !isValidHttpUrl(raw)) { notify('Image URL must be a valid http(s) URL.', 'error'); return }
     const ok = await patchTopic(topic.id, { image_url: raw || null }, `imgurl-${topic.id}`)
     if (ok) notify('Image URL saved')
   }
-
   const saveTopicAlt = async (topic) => {
     const raw = ((drafts[topic.id]?.image_alt ?? topic.image_alt) || '').trim()
     const ok = await patchTopic(topic.id, { image_alt: raw || null }, `alt-${topic.id}`)
     if (ok) notify('Image alt saved')
   }
-
   const saveTopicSchedule = async (topic) => {
     const draft = drafts[topic.id] || {}
     const date = draft.date ?? utcIsoToIstInput(topic.scheduled_at).date
     const time = draft.time ?? utcIsoToIstInput(topic.scheduled_at).time
-    if (!date && !time) {
-      const ok = await patchTopic(topic.id, { scheduled_at: null }, `sched-${topic.id}`)
-      if (ok) notify('Schedule cleared')
-      return
-    }
-    if (!date || !time) {
-      notify('Pick both date and time (IST), or clear both.', 'error')
-      return
-    }
-    if (isPastIst(date, time)) {
-      notify('That time is in the past (IST).', 'error')
-      return
-    }
+    if (!date && !time) { const ok = await patchTopic(topic.id, { scheduled_at: null }, `sched-${topic.id}`); if (ok) notify('Schedule cleared'); return }
+    if (!date || !time) { notify('Pick both date and time (IST), or clear both.', 'error'); return }
+    if (isPastIst(date, time)) { notify('That time is in the past (IST).', 'error'); return }
     const iso = istLocalToUtcIso(date, time)
     const ok = await patchTopic(topic.id, { scheduled_at: iso }, `sched-${topic.id}`)
     if (ok) notify('Schedule saved')
   }
-
   const saveTopicReader = async (topic) => {
     const raw = ((drafts[topic.id]?.target_reader ?? topic.target_reader) || '').trim()
     const ok = await patchTopic(topic.id, { target_reader: raw || null }, `reader-${topic.id}`)
     if (ok) notify('Target reader saved')
   }
-
-  const draftValue = (topic, key, fallback = '') => (drafts[topic.id]?.[key] ?? (topic[key] ?? fallback))
   const setDraft = (id, key, value) => setDrafts(current => ({ ...current, [id]: { ...(current[id] || {}), [key]: value } }))
 
-  if (loading) return <Spinner label="Loading Auto Blog..."/>
+  const filteredPosts = useMemo(() => {
+    const q = postQuery.trim().toLowerCase()
+    return posts.filter(post => {
+      const matchesStatus = postStatusFilter === 'all' ? true : post.status === postStatusFilter
+      const matchesQ = !q || [post.title, post.slug, post.category, post.focus_keyword, ...(post.tags || [])].some(v => asText(v).toLowerCase().includes(q))
+      const matchesMissing = !missingOnly || missingPostWarnings(post).length > 0
+      return matchesStatus && matchesQ && matchesMissing
+    })
+  }, [posts, postQuery, postStatusFilter, missingOnly])
+
+  const editorDirty = useMemo(() => {
+    if (!editor || !editorBase) return false
+    return JSON.stringify(postSnapshot(editor)) !== JSON.stringify(postSnapshot(editorBase))
+  }, [editor, editorBase])
+
+  const closeEditorNow = () => {
+    setEditorOpen(false)
+    setEditor(null)
+    setEditorBase(null)
+    setEditorOriginalSlug('')
+    setEditorSlugUnlocked(false)
+    setEditorNotice('')
+    setAiPreview(null)
+    setConfirmCloseEditor(false)
+    setRevisions([])
+    setEditorTab('write')
+  }
+  const requestCloseEditor = () => {
+    if (editorBusy) return
+    if (aiPreview) { setAiPreview(null); return }
+    if (confirmDeletePost) { setConfirmDeletePost(null); return }
+    if (editorDirty) { setConfirmCloseEditor(true); return }
+    closeEditorNow()
+  }
+
+  useEffect(() => {
+    if (!editorOpen) return
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      requestCloseEditor()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  const openEditor = async (post) => {
+    const normalized = normalizePost(post)
+    setEditor({ ...normalized, published_at: toLocalInput(normalized.published_at) })
+    setEditorBase({ ...normalized, published_at: toLocalInput(normalized.published_at) })
+    setEditorOriginalSlug(normalized.slug)
+    setEditorSlugUnlocked(false)
+    setEditorNotice('')
+    setAiPreview(null)
+    setConfirmCloseEditor(false)
+    setEditorTab('write')
+    setEditorOpen(true)
+    setRevisions([])
+    try {
+      const { data, error } = await supabase.from('blog_post_revisions').select('id,created_at,snapshot').eq('post_id', post.id).order('created_at', { ascending: false }).limit(5)
+      if (!error && data) setRevisions(data)
+    } catch { /* table may not exist yet */ }
+  }
+
+  const setEditorField = (key, value) => setEditor(current => current ? ({ ...current, [key]: value }) : current)
+  const onEditorTitle = (value) => {
+    setEditor(current => {
+      if (!current) return current
+      const next = { ...current, title: value }
+      if (!current.seo_title || current.seo_title === metaTitleFrom(current.title)) next.seo_title = metaTitleFrom(value)
+      return next
+    })
+  }
+
+  const addEditorCategory = async () => {
+    await askNewCategory((name) => setEditorField('category', name))
+  }
+
+  const handleEditorImageUpload = async (file) => {
+    if (!file) return
+    setEditorBusy('image')
+    try {
+      const url = await uploadTopicImage(file)
+      setEditorField('cover_image_url', url)
+      notify('Image uploaded')
+    } catch (err) {
+      notify(err.message || 'Could not upload image', 'error')
+    } finally {
+      if (editorImageRef.current) editorImageRef.current.value = ''
+      setEditorBusy('')
+    }
+  }
+
+  const applySuggestion = (field, value) => {
+    if (!editor) return
+    if (field === 'tags') setEditorField('tags', cleanTags(value))
+    else if (field === 'faq') setEditorField('faq', cleanFaqItems(value))
+    else if (field === 'category') {
+      const pick = asText(value).trim()
+      const match = categories.find(c => c.toLowerCase() === pick.toLowerCase())
+      setEditorField('category', match || (categories.includes(pick) ? pick : pick))
+    } else setEditorField(field, value)
+    setAiPreview(null)
+    setEditorNotice(`Applied AI suggestion to ${field.replace('_', ' ')}.`)
+  }
+
+  const suggestField = async (field) => {
+    if (!editor) return
+    setEditorBusy(`ai-${field}`)
+    setAiPreview(null)
+    try {
+      const body = {
+        task: field === 'faq' ? 'faq' : 'field',
+        field,
+        title: editor.title,
+        focus_keyword: editor.focus_keyword,
+        content: editor.content,
+        excerpt: editor.excerpt,
+        language: 'English',
+        categories,
+        existing_tags: editor.tags,
+        existing: { excerpt: editor.excerpt, content: editor.content, tags: editor.tags, category: editor.category },
+        current: field === 'tags' ? editor.tags : field === 'faq' ? editor.faq : field === 'category' ? editor.category : field === 'alt_text' ? editor.cover_alt : field === 'meta_title' ? editor.seo_title : field === 'meta_description' ? editor.seo_description : editor[field] || ''
+      }
+      const data = await invokeAI(body)
+      let value = field === 'faq' ? (data.faq || []) : data.value
+      if (field === 'category') {
+        const allowed = new Set(categories.map(c => c.toLowerCase()))
+        const pick = asText(value).trim()
+        if (!allowed.has(pick.toLowerCase())) {
+          const fromContent = categories.find(c => editor.content.toLowerCase().includes(c.toLowerCase()))
+          value = fromContent || categories[0] || ''
+        } else {
+          value = categories.find(c => c.toLowerCase() === pick.toLowerCase()) || pick
+        }
+      }
+      if (field === 'tags') value = cleanTags(value)
+      if (field === 'faq') value = cleanFaqItems(value)
+      if (field === 'meta_description') value = asText(value).slice(0, 160)
+      if (field === 'excerpt') value = asText(value).slice(0, 200)
+      setAiPreview({ kind: 'field', field, value })
+    } catch (err) {
+      notify(err.message || 'AI suggestion failed', 'error')
+    } finally {
+      setEditorBusy('')
+    }
+  }
+
+  const fixAllMissing = async () => {
+    if (!editor) return
+    const missing = []
+    if (!editor.focus_keyword.trim()) missing.push('focus_keyword')
+    if (!editor.seo_title.trim()) missing.push('meta_title')
+    if (!editor.seo_description.trim()) missing.push('meta_description')
+    if (!editor.excerpt.trim()) missing.push('excerpt')
+    if (cleanTags(editor.tags).length === 0) missing.push('tags')
+    if (!editor.category.trim()) missing.push('category')
+    if (!editor.cover_alt.trim()) missing.push('alt_text')
+    if (cleanFaqItems(editor.faq).length === 0) missing.push('faq')
+    if (!missing.length) { notify('No missing fields to fill.'); return }
+    setEditorBusy('ai-all')
+    setAiPreview(null)
+    try {
+      const suggestions = {}
+      for (const field of missing) {
+        const body = {
+          task: field === 'faq' ? 'faq' : 'field',
+          field,
+          title: editor.title,
+          focus_keyword: editor.focus_keyword || suggestions.focus_keyword || '',
+          content: editor.content,
+          excerpt: editor.excerpt || suggestions.excerpt || '',
+          language: 'English',
+          categories,
+          existing_tags: editor.tags,
+          existing: { excerpt: editor.excerpt || suggestions.excerpt || '', content: editor.content, tags: editor.tags, category: editor.category },
+          current: ''
+        }
+        const data = await invokeAI(body)
+        let value = field === 'faq' ? (data.faq || []) : data.value
+        if (field === 'category') {
+          const allowed = new Set(categories.map(c => c.toLowerCase()))
+          const pick = asText(value).trim()
+          value = allowed.has(pick.toLowerCase()) ? (categories.find(c => c.toLowerCase() === pick.toLowerCase()) || pick) : (categories[0] || '')
+        }
+        if (field === 'tags') value = cleanTags(value)
+        if (field === 'faq') value = cleanFaqItems(value)
+        suggestions[field] = value
+      }
+      // only keep fields that are still empty
+      const filtered = {}
+      for (const [field, value] of Object.entries(suggestions)) {
+        const current = field === 'tags' ? editor.tags : field === 'faq' ? editor.faq : field === 'alt_text' ? editor.cover_alt : field === 'meta_title' ? editor.seo_title : field === 'meta_description' ? editor.seo_description : editor[field]
+        const empty = field === 'tags' ? cleanTags(current).length === 0 : field === 'faq' ? cleanFaqItems(current).length === 0 : !asText(current).trim()
+        if (empty) filtered[field] = value
+      }
+      if (Object.keys(filtered).length === 0) { notify('No missing fields to fill.'); return }
+      setAiPreview({ kind: 'all', value: filtered })
+    } catch (err) {
+      notify(err.message || 'AI fix failed', 'error')
+    } finally {
+      setEditorBusy('')
+    }
+  }
+
+  const applyAllSuggestions = () => {
+    if (!aiPreview || aiPreview.kind !== 'all') return
+    setEditor(current => {
+      if (!current) return current
+      const next = { ...current }
+      for (const [field, value] of Object.entries(aiPreview.value)) {
+        if (field === 'tags') next.tags = cleanTags(value)
+        else if (field === 'faq') next.faq = cleanFaqItems(value)
+        else if (field === 'alt_text') next.cover_alt = asText(value)
+        else if (field === 'meta_title') next.seo_title = asText(value)
+        else if (field === 'meta_description') next.seo_description = asText(value)
+        else next[field] = value
+      }
+      return next
+    })
+    setAiPreview(null)
+    setEditorNotice('Applied AI suggestions to missing fields. Review before saving.')
+  }
+
+  const saveRevision = async (postId, snapshot) => {
+    try {
+      const { error } = await supabase.from('blog_post_revisions').insert({ post_id: postId, snapshot })
+      if (error) throw error
+      const { data } = await supabase.from('blog_post_revisions').select('id,created_at').eq('post_id', postId).order('created_at', { ascending: false })
+      const extra = (data || []).slice(REVISION_LIMIT)
+      if (extra.length) await supabase.from('blog_post_revisions').delete().in('id', extra.map(r => r.id))
+    } catch (err) {
+      console.warn('Revision save skipped:', err?.message || err)
+    }
+  }
+
+  const savePost = async (mode = 'save') => {
+    if (!editor) return
+    const nextStatus = mode === 'publish' ? 'published' : editor.status
+    const form = { ...editor, status: nextStatus }
+    const { errors, warnings } = postValidation(form)
+    if (errors.length) { notify(errors[0], 'error'); return }
+    if (warnings.length) notify(`Saved with warnings: ${warnings[0]}`, 'error')
+    setEditorBusy(mode === 'publish' ? 'publish' : 'save')
+    try {
+      const nowIso = new Date().toISOString()
+      const oldSlug = editorOriginalSlug.trim()
+      const newSlug = slugify(form.slug || form.title)
+      if (!newSlug) { notify('Slug is required.', 'error'); return }
+      const publishAtIso = form.published_at ? localInputToIso(form.published_at) : null
+      const payload = {
+        title: form.title.trim(),
+        slug: newSlug,
+        excerpt: form.excerpt.trim() || null,
+        focus_keyword: form.focus_keyword.trim() || null,
+        seo_title: form.seo_title.trim() || null,
+        seo_description: form.seo_description.trim() || null,
+        category: form.category.trim() || null,
+        tags: cleanTags(form.tags),
+        target_reader: form.target_reader.trim() || null,
+        cover_image_url: form.cover_image_url.trim() || null,
+        cover_alt: form.cover_alt.trim() || null,
+        content: form.content || '',
+        faq: cleanFaqItems(form.faq),
+        noindex: !!form.noindex,
+        status: nextStatus,
+        published_at: publishAtIso || (nextStatus === 'published' ? nowIso : (form.published_at || null)),
+        reading_time: Math.max(1, readingTime(form.content || '')),
+        updated_at: nowIso
+      }
+
+      if (oldSlug && newSlug && oldSlug !== newSlug) {
+        const { error: redirErr } = await supabase.from('blog_slug_redirects').upsert({ old_slug: oldSlug, post_id: form.id }, { onConflict: 'old_slug' })
+        if (redirErr && !/does not exist|relation/i.test(redirErr.message || '')) throw redirErr
+      }
+
+      const { data, error } = await supabase.from('blog_posts').update(payload).eq('id', form.id).select('*').single()
+      if (error) throw error
+
+      await saveRevision(form.id, postSnapshot(editorBase || editor))
+
+      const normalized = normalizePost(data)
+      const withLocal = { ...normalized, published_at: toLocalInput(normalized.published_at) }
+      setEditor(withLocal)
+      setEditorBase(withLocal)
+      setEditorOriginalSlug(normalized.slug)
+      setEditorSlugUnlocked(false)
+      setPosts(current => current.map(p => p.id === normalized.id ? normalized : p))
+      notify(mode === 'publish' ? 'Post saved and published' : 'Post saved')
+      await loadPosts(false)
+      try {
+        const { data: revs } = await supabase.from('blog_post_revisions').select('id,created_at,snapshot').eq('post_id', form.id).order('created_at', { ascending: false }).limit(5)
+        if (revs) setRevisions(revs)
+      } catch { /* ignore */ }
+    } catch (err) {
+      console.error('Save post failed:', err)
+      notify(err.message || 'Could not save post', 'error')
+    } finally {
+      setEditorBusy('')
+    }
+  }
+
+  const revertToRevision = async (rev) => {
+    if (!editor || !rev?.snapshot) return
+    const snap = rev.snapshot
+    const next = { ...editor, ...snap, id: editor.id, tags: cleanTags(snap.tags), faq: cleanFaqItems(snap.faq), published_at: toLocalInput(snap.published_at) }
+    setEditor(next)
+    setEditorNotice(`Revision from ${formatDateTime(rev.created_at)} loaded. Click Save changes to apply.`)
+  }
+
+  const deletePost = async () => {
+    if (!confirmDeletePost) return
+    setEditorBusy('delete-post')
+    try {
+      const { error } = await supabase.from('blog_posts').delete().eq('id', confirmDeletePost.id)
+      if (error) throw error
+      setPosts(current => current.filter(p => p.id !== confirmDeletePost.id))
+      notify('Post deleted')
+      setConfirmDeletePost(null)
+      if (editor?.id === confirmDeletePost.id) closeEditorNow()
+    } catch (err) {
+      notify(err.message || 'Could not delete post', 'error')
+    } finally {
+      setEditorBusy('')
+    }
+  }
 
   const mode = settings.schedule_mode || 'interval'
+  const editorValidation = editor ? postValidation(editor) : { warnings: [], errors: [] }
+  const previewHtml = editor ? DOMPurify.sanitize(marked.parse(editor.content || '')) : ''
 
   return (
     <div className="auto-blog-page">
@@ -601,7 +1051,7 @@ export default function AutoBlog({ notify }) {
           <p className="page-subtitle">Publish AI-written posts on a schedule. Review everything in the Posts editor.</p>
         </div>
         <div className="auto-blog-head-actions">
-          <button type="button" className="button ghost" onClick={() => load(false)} disabled={!!busy}>
+          <button type="button" className="button ghost" onClick={() => { load(false); loadPosts(false) }} disabled={!!busy}>
             <RefreshCw className={`icon-16${busy ? '' : ''}`} aria-hidden="true"/>
             <span>Refresh</span>
           </button>
@@ -635,33 +1085,21 @@ export default function AutoBlog({ notify }) {
 
         <FormCard title="Automation" description="Control when Auto Blog publishes the next queued topic.">
           <div className="auto-blog-status">
-            <div>
-              <span>Status</span>
-              <strong>{settings.enabled ? 'ON' : 'OFF'}</strong>
-            </div>
-            <div>
-              <span>Next run</span>
-              <strong>{nextRun || 'Disabled'}</strong>
-            </div>
-            <div>
-              <span>Last run</span>
-              <strong>{formatDateTime(settings.last_run_at)}</strong>
-            </div>
+            <div><span>Status</span><strong>{settings.enabled ? 'ON' : 'OFF'}</strong></div>
+            <div><span>Next run</span><strong>{nextRun || 'Disabled'}</strong></div>
+            <div><span>Last run</span><strong>{formatDateTime(settings.last_run_at)}</strong></div>
           </div>
-
           <div className="auto-blog-settings">
             <label className="toggle">
               <input type="checkbox" checked={!!settings.enabled} onChange={e => setSetting('enabled', e.target.checked)}/>
               <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
               <span className="toggle-label">Auto publish is {settings.enabled ? 'on' : 'off'}</span>
             </label>
-
             <Field label="Schedule mode" htmlFor="auto-blog-mode" hint="Exact mode publishes a queued topic only when its date/time is due (IST).">
               <Select id="auto-blog-mode" value={mode} onChange={e => setSetting('schedule_mode', e.target.value)}>
                 {SCHEDULE_MODES.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
               </Select>
             </Field>
-
             {mode === 'interval' && (
               <Field label="Publish interval" htmlFor="auto-blog-interval">
                 <Select id="auto-blog-interval" value={String(settings.interval_hours || 24)} onChange={e => setSetting('interval_hours', Number(e.target.value))}>
@@ -669,18 +1107,12 @@ export default function AutoBlog({ notify }) {
                 </Select>
               </Field>
             )}
-
             {mode === 'daily' && (
               <FormGrid>
-                <Field label="Daily time (IST)" htmlFor="auto-blog-daily-time">
-                  <Input id="auto-blog-daily-time" type="time" value={settings.daily_time || ''} onChange={e => setSetting('daily_time', e.target.value)}/>
-                </Field>
-                <Field label="Start date (IST)" htmlFor="auto-blog-daily-start">
-                  <Input id="auto-blog-daily-start" type="date" value={settings.daily_start_date || ''} onChange={e => setSetting('daily_start_date', e.target.value)}/>
-                </Field>
+                <Field label="Daily time (IST)" htmlFor="auto-blog-daily-time"><Input id="auto-blog-daily-time" type="time" value={settings.daily_time || ''} onChange={e => setSetting('daily_time', e.target.value)}/></Field>
+                <Field label="Start date (IST)" htmlFor="auto-blog-daily-start"><Input id="auto-blog-daily-start" type="date" value={settings.daily_start_date || ''} onChange={e => setSetting('daily_start_date', e.target.value)}/></Field>
               </FormGrid>
             )}
-
             <Field label="Default category" htmlFor="auto-blog-default-category" hint="Used when a topic is set to “Use default”, or as fallback for AI choice.">
               <div className="auto-inline-row">
                 <Select id="auto-blog-default-category" value={settings.default_category || ''} onChange={e => { if (e.target.value === '__new__') { askNewCategory(v => setSetting('default_category', v)); return } setSetting('default_category', e.target.value) }}>
@@ -690,7 +1122,6 @@ export default function AutoBlog({ notify }) {
                 </Select>
               </div>
             </Field>
-
             <div className="auto-blog-save-row">
               <button type="button" className="button" onClick={saveSettings} disabled={busy === 'settings' || !settingsDirty}>
                 {busy === 'settings' && <span className="btn-spinner" aria-hidden="true"/>}
@@ -699,10 +1130,7 @@ export default function AutoBlog({ notify }) {
               {settingsDirty && <span className="muted small">Unsaved changes</span>}
             </div>
           </div>
-
-          <p className="settings-note">
-            Auto posts are published with <code>noindex</code> by default. Open a post in the editor to review it and turn indexing on when ready.
-          </p>
+          <p className="settings-note">Auto posts are published with <code>noindex</code> by default. Open a post in the editor to review it and turn indexing on when ready.</p>
         </FormCard>
       </div>
 
@@ -714,7 +1142,6 @@ export default function AutoBlog({ notify }) {
             <span>Add topic</span>
           </button>
         </form>
-
         <div className="auto-topic-meta">
           <FormGrid>
             <Field label="Category" htmlFor="new-topic-category">
@@ -729,28 +1156,18 @@ export default function AutoBlog({ notify }) {
               <Input id="new-topic-reader" value={newTargetReader} onChange={e => setNewTargetReader(e.target.value)} placeholder="Overrides the default for this topic"/>
             </Field>
           </FormGrid>
-
           {mode === 'exact' && (
             <FormGrid>
-              <Field label="Publish date (IST)" htmlFor="new-topic-date">
-                <Input id="new-topic-date" type="date" value={newScheduledAt.date} onChange={e => setNewScheduledAt(c => ({ ...c, date: e.target.value }))}/>
-              </Field>
-              <Field label="Publish time (IST)" htmlFor="new-topic-time">
-                <Input id="new-topic-time" type="time" value={newScheduledAt.time} onChange={e => setNewScheduledAt(c => ({ ...c, time: e.target.value }))}/>
-              </Field>
+              <Field label="Publish date (IST)" htmlFor="new-topic-date"><Input id="new-topic-date" type="date" value={newScheduledAt.date} onChange={e => setNewScheduledAt(c => ({ ...c, date: e.target.value }))}/></Field>
+              <Field label="Publish time (IST)" htmlFor="new-topic-time"><Input id="new-topic-time" type="time" value={newScheduledAt.time} onChange={e => setNewScheduledAt(c => ({ ...c, time: e.target.value }))}/></Field>
             </FormGrid>
           )}
           {mode === 'exact' && newScheduledAt.date && newScheduledAt.time && isPastIst(newScheduledAt.date, newScheduledAt.time) && (
             <p className="field-warn">This time is in the past (IST). Choose a future time.</p>
           )}
-
           <FormGrid>
-            <Field label="Image URL (optional, https)" htmlFor="new-topic-image-url">
-              <Input id="new-topic-image-url" value={newImageUrl} onChange={e => setNewImageUrl(e.target.value)} placeholder="https://..."/>
-            </Field>
-            <Field label="Image alt text (optional)" htmlFor="new-topic-image-alt">
-              <Input id="new-topic-image-alt" value={newImageAlt} onChange={e => setNewImageAlt(e.target.value)} placeholder="Leave empty to let AI write it"/>
-            </Field>
+            <Field label="Image URL (optional, https)" htmlFor="new-topic-image-url"><Input id="new-topic-image-url" value={newImageUrl} onChange={e => setNewImageUrl(e.target.value)} placeholder="https://..."/></Field>
+            <Field label="Image alt text (optional)" htmlFor="new-topic-image-alt"><Input id="new-topic-image-alt" value={newImageAlt} onChange={e => setNewImageAlt(e.target.value)} placeholder="Leave empty to let AI write it"/></Field>
           </FormGrid>
           <p className="muted small">To upload an image file (jpg/png/webp, max 2 MB), add the topic first, then use “Upload image” on the topic row.</p>
         </div>
@@ -865,39 +1282,83 @@ export default function AutoBlog({ notify }) {
         ) : (
           <div className="table-wrap">
             <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Topic</th>
-                  <th>Result</th>
-                  <th>Post</th>
-                </tr>
-              </thead>
+              <thead><tr><th>Time</th><th>Topic</th><th>Result</th><th>Post</th></tr></thead>
               <tbody>
                 {runs.map(run => (
                   <tr key={run.id}>
-                    <td>
-                      <div className="auto-topic-cell">
-                        <span>{formatDateTime(run.created_at)}</span>
-                        <span className="muted small">{relativeTime(run.created_at)}</span>
-                      </div>
-                    </td>
+                    <td><div className="auto-topic-cell"><span>{formatDateTime(run.created_at)}</span><span className="muted small">{relativeTime(run.created_at)}</span></div></td>
                     <td>{run.topic || '—'}</td>
-                    <td>
-                      <div className="auto-topic-cell">
-                        <span className={`status-pill ${run.status === 'success' ? 'success' : 'danger'}`}>{run.status === 'success' ? 'Success' : 'Error'}</span>
-                        <span className="muted small">{run.message || '—'}</span>
-                      </div>
-                    </td>
-                    <td>
-                      {run.post_slug && SITE_URL ? (
-                        <a className="table-link" href={`${SITE_URL}/blog/${run.post_slug}`} target="_blank" rel="noreferrer">{run.post_title || run.post_slug}</a>
-                      ) : (run.post_title || '—')}
-                    </td>
+                    <td><div className="auto-topic-cell"><span className={`status-pill ${run.status === 'success' ? 'success' : 'danger'}`}>{run.status === 'success' ? 'Success' : 'Error'}</span><span className="muted small">{run.message || '—'}</span></div></td>
+                    <td>{run.post_slug && SITE_URL ? (<a className="table-link" href={`${SITE_URL}/blog/${run.post_slug}`} target="_blank" rel="noreferrer">{run.post_title || run.post_slug}</a>) : (run.post_title || '—')}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </FormCard>
+
+      <FormCard
+        title="Published posts"
+        description="Edit published, draft or archived posts. Changes go live on the public blog after save."
+        actions={<span className="muted small">{filteredPosts.length} shown · {posts.length} total</span>}
+      >
+        <div className="auto-posts-toolbar">
+          <div className="auto-posts-search">
+            <Search className="icon-16" aria-hidden="true"/>
+            <Input value={postQuery} onChange={e => setPostQuery(e.target.value)} placeholder="Search title, slug, category, tag..." aria-label="Search posts"/>
+          </div>
+          <Select value={postStatusFilter} onChange={e => setPostStatusFilter(e.target.value)} aria-label="Filter by status">
+            <option value="all">All statuses</option>
+            <option value="published">Published</option>
+            <option value="draft">Draft</option>
+            <option value="archived">Archived</option>
+            <option value="scheduled">Scheduled</option>
+          </Select>
+          <label className="auto-missing-toggle">
+            <input type="checkbox" checked={missingOnly} onChange={e => setMissingOnly(e.target.checked)}/>
+            <span>Only posts with missing fields</span>
+          </label>
+        </div>
+
+        {postsLoading ? <Spinner label="Loading posts..."/> : filteredPosts.length === 0 ? (
+          <EmptyState icon="file" title="No posts found" description="Try a different filter, or wait for Auto Blog to publish a post."/>
+        ) : (
+          <div className="auto-posts-grid">
+            {filteredPosts.map(post => {
+              const warnings = missingPostWarnings(post)
+              const cover = post.cover_image_url
+              return (
+                <article key={post.id} className="auto-post-card">
+                  <div className="auto-post-card-media">
+                    {cover ? <img src={cover} alt={post.cover_alt || post.title} loading="lazy"/> : <div className="auto-post-cover-empty">No image</div>}
+                  </div>
+                  <div className="auto-post-card-body">
+                    <div className="auto-post-card-top">
+                      <span className={`status-pill ${post.status === 'published' ? 'success' : post.status === 'draft' ? 'warning' : post.status === 'archived' ? 'muted' : 'info'}`}>{post.status}</span>
+                      <span className={`status-pill ${post.noindex ? 'muted' : 'info'}`}>{post.noindex ? 'Auto' : 'Manual'}</span>
+                    </div>
+                    <h3 className="auto-post-card-title">{post.title || '(Untitled)'}</h3>
+                    <p className="auto-post-card-meta">
+                      <span>{post.category || 'No category'}</span>
+                      <span>·</span>
+                      <span>{postDisplayDate(post.published_at || post.updated_at || post.created_at)}</span>
+                    </p>
+                    {warnings.length > 0 && (
+                      <div className="auto-post-warnings">
+                        {warnings.map(w => <span key={w} className="auto-warn-pill">{w}</span>)}
+                      </div>
+                    )}
+                    <div className="auto-post-card-actions">
+                      <button type="button" className="button secondary small" onClick={() => openEditor(post)}><Pencil className="icon-14" aria-hidden="true"/>Edit</button>
+                      {SITE_URL && post.slug && post.status === 'published' && (
+                        <a className="button ghost small" href={`${SITE_URL}/blog/${post.slug}`} target="_blank" rel="noreferrer"><ExternalLink className="icon-14" aria-hidden="true"/>View</a>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              )
+            })}
           </div>
         )}
       </FormCard>
@@ -912,6 +1373,228 @@ export default function AutoBlog({ notify }) {
         onCancel={closeConfirm}
         onConfirm={removeTopic}
       />
+
+      <Confirm
+        open={!!confirmDeletePost}
+        title="Delete post?"
+        message={confirmDeletePost ? `Delete "${confirmDeletePost.title || confirmDeletePost.slug}" permanently? This cannot be undone.` : ''}
+        confirmLabel="Delete post"
+        danger
+        busy={editorBusy === 'delete-post'}
+        onCancel={() => { if (editorBusy !== 'delete-post') setConfirmDeletePost(null) }}
+        onConfirm={deletePost}
+      />
+
+      <Confirm
+        open={confirmCloseEditor}
+        title="Discard unsaved changes?"
+        message="You have unsaved changes in this post. Close without saving?"
+        confirmLabel="Discard changes"
+        danger
+        busy={false}
+        onCancel={() => setConfirmCloseEditor(false)}
+        onConfirm={closeEditorNow}
+      />
+
+      {editorOpen && editor && (
+        <div className="auto-editor-overlay" role="dialog" aria-modal="true" aria-label="Edit post" onMouseDown={e => { if (e.target === e.currentTarget) requestCloseEditor() }}>
+          <div className="auto-editor-drawer" onMouseDown={e => e.stopPropagation()}>
+            <div className="auto-editor-head">
+              <div>
+                <p className="eyebrow">Edit post</p>
+                <h2 className="auto-editor-title">{editor.title || 'Untitled post'}</h2>
+                <p className="muted small">{editorDirty ? 'Unsaved changes' : 'All changes saved'}{editor.updated_at ? ` · Updated ${relativeTime(editor.updated_at)}` : ''}</p>
+              </div>
+              <div className="auto-editor-head-actions">
+                <button type="button" className="button ghost small" onClick={fixAllMissing} disabled={!!editorBusy}>
+                  {editorBusy === 'ai-all' ? <span className="btn-spinner" aria-hidden="true"/> : <Sparkles className="icon-14" aria-hidden="true"/>}
+                  <span>Fix all missing with AI</span>
+                </button>
+                <button type="button" className="icon-button" onClick={requestCloseEditor} aria-label="Close editor"><X className="icon-18" aria-hidden="true"/></button>
+              </div>
+            </div>
+
+            {editorNotice && <div className="auto-editor-notice"><CheckPill />{editorNotice}</div>}
+            {editorValidation.warnings.length > 0 && (
+              <div className="auto-editor-warnings">
+                {editorValidation.warnings.map(w => <span key={w} className="auto-warn-pill"><AlertTriangle className="icon-12" aria-hidden="true"/>{w}</span>)}
+              </div>
+            )}
+
+            {aiPreview && (
+              <div className="auto-ai-preview">
+                <div className="auto-ai-preview-head">
+                  <strong>{aiPreview.kind === 'all' ? 'AI suggestions for missing fields' : `AI suggestion: ${aiPreview.field.replace('_', ' ')}`}</strong>
+                  <span className="muted small">Review before applying. No facts/links/stats are invented by this UI.</span>
+                </div>
+                <pre className="auto-ai-preview-body">{typeof aiPreview.value === 'string' ? aiPreview.value : JSON.stringify(aiPreview.value, null, 2)}</pre>
+                <div className="auto-ai-preview-actions">
+                  <button type="button" className="button" onClick={() => aiPreview.kind === 'all' ? applyAllSuggestions() : applySuggestion(aiPreview.field, aiPreview.value)}>Use this</button>
+                  <button type="button" className="button ghost" onClick={() => setAiPreview(null)}>Discard</button>
+                </div>
+              </div>
+            )}
+
+            <div className="auto-editor-body">
+              <section className="auto-editor-section">
+                <Field label="Title" htmlFor="edit-title" hint={`${editor.title.trim().length} chars (target 40-65)`}>
+                  <Input id="edit-title" value={editor.title} onChange={e => onEditorTitle(e.target.value)} />
+                </Field>
+
+                <Field label="Slug" htmlFor="edit-slug" hint={editorSlugUnlocked ? 'Unlocked: changing slug will save the old slug for a 301 redirect.' : 'Locked to avoid breaking links.'}>
+                  <div className="auto-inline-row">
+                    <Input id="edit-slug" value={editor.slug} onChange={e => setEditorField('slug', e.target.value)} disabled={!editorSlugUnlocked} />
+                    {!editorSlugUnlocked ? (
+                      <button type="button" className="button ghost small" onClick={() => { if (window.confirm('Changing the slug breaks the old link. Continue?')) setEditorSlugUnlocked(true) }}><Unlock className="icon-14" aria-hidden="true"/>Unlock</button>
+                    ) : (
+                      <span className="field-warn">Old slug will redirect (301)</span>
+                    )}
+                  </div>
+                </Field>
+
+                <Field label="Excerpt" htmlFor="edit-excerpt" hint={`${editor.excerpt.length}/200`}>
+                  <Textarea id="edit-excerpt" rows={3} value={editor.excerpt} onChange={e => setEditorField('excerpt', e.target.value)} />
+                  <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('excerpt')} disabled={!!editorBusy}>{editorBusy === 'ai-excerpt' ? '...' : 'Suggest with AI'}</button>
+                </Field>
+
+                <FormGrid>
+                  <Field label="Focus keyword" htmlFor="edit-focus">
+                    <Input id="edit-focus" value={editor.focus_keyword} onChange={e => setEditorField('focus_keyword', e.target.value)} />
+                    <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('focus_keyword')} disabled={!!editorBusy}>{editorBusy === 'ai-focus_keyword' ? '...' : 'Suggest with AI'}</button>
+                  </Field>
+                  <Field label="Target reader" htmlFor="edit-reader">
+                    <Input id="edit-reader" value={editor.target_reader} onChange={e => setEditorField('target_reader', e.target.value)} />
+                  </Field>
+                </FormGrid>
+
+                <Field label="Meta title" htmlFor="edit-meta-title" hint={`${editor.seo_title.length}/60`}>
+                  <Input id="edit-meta-title" value={editor.seo_title} onChange={e => setEditorField('seo_title', e.target.value)} />
+                  <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('meta_title')} disabled={!!editorBusy}>{editorBusy === 'ai-meta_title' ? '...' : 'Suggest with AI'}</button>
+                </Field>
+
+                <Field label="Meta description" htmlFor="edit-meta-desc" hint={`${editor.seo_description.length}/160`}>
+                  <Textarea id="edit-meta-desc" rows={3} value={editor.seo_description} onChange={e => setEditorField('seo_description', e.target.value)} />
+                  <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('meta_description')} disabled={!!editorBusy}>{editorBusy === 'ai-meta_description' ? '...' : 'Suggest with AI'}</button>
+                </Field>
+
+                <FormGrid>
+                  <Field label="Category" htmlFor="edit-category">
+                    <div className="auto-inline-row">
+                      <Select id="edit-category" value={editor.category} onChange={e => { if (e.target.value === '__new__') { addEditorCategory(); return } setEditorField('category', e.target.value) }}>
+                        <option value="">Select category</option>
+                        {categories.map(c => <option key={c} value={c}>{c}</option>)}
+                        <option value="__new__">+ New category…</option>
+                      </Select>
+                    </div>
+                    <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('category')} disabled={!!editorBusy}>{editorBusy === 'ai-category' ? '...' : 'Suggest with AI'}</button>
+                  </Field>
+                  <Field label="Tags (comma separated)" htmlFor="edit-tags" hint={`${cleanTags(editor.tags).length} tags (target 3-6)`}>
+                    <Input id="edit-tags" value={Array.isArray(editor.tags) ? editor.tags.join(', ') : editor.tags} onChange={e => setEditorField('tags', e.target.value)} />
+                    <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('tags')} disabled={!!editorBusy}>{editorBusy === 'ai-tags' ? '...' : 'Suggest with AI'}</button>
+                  </Field>
+                </FormGrid>
+              </section>
+
+              <section className="auto-editor-section">
+                <h3 className="auto-editor-section-title">Cover image</h3>
+                {editor.cover_image_url ? <img src={editor.cover_image_url} alt={editor.cover_alt || editor.title} className="auto-editor-cover" /> : <div className="auto-editor-cover-empty">No cover image</div>}
+                <div className="auto-inline-row">
+                  <label className="button secondary small">
+                    <Upload className="icon-14" aria-hidden="true"/><span>{editorBusy === 'image' ? 'Uploading...' : 'Upload image'}</span>
+                    <input ref={editorImageRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={e => handleEditorImageUpload(e.target.files?.[0])}/>
+                  </label>
+                  {editor.cover_image_url && <button type="button" className="button ghost small" onClick={() => setEditorField('cover_image_url', '')}>Remove image</button>}
+                </div>
+                <Field label="Image URL (https)" htmlFor="edit-image-url">
+                  <Input id="edit-image-url" value={editor.cover_image_url} onChange={e => setEditorField('cover_image_url', e.target.value)} placeholder="https://..." />
+                </Field>
+                <Field label="Image alt text" htmlFor="edit-alt">
+                  <Input id="edit-alt" value={editor.cover_alt} onChange={e => setEditorField('cover_alt', e.target.value)} />
+                  <button type="button" className="button ghost small auto-ai-inline" onClick={() => suggestField('alt_text')} disabled={!!editorBusy}>{editorBusy === 'ai-alt_text' ? '...' : 'Suggest with AI'}</button>
+                </Field>
+              </section>
+
+              <section className="auto-editor-section">
+                <div className="auto-editor-section-head">
+                  <h3 className="auto-editor-section-title">Content (Markdown)</h3>
+                  <div className="auto-inline-row">
+                    <button type="button" className={`button ghost small ${editorTab === 'write' ? 'active' : ''}`} onClick={() => setEditorTab('write')}>Write</button>
+                    <button type="button" className={`button ghost small ${editorTab === 'preview' ? 'active' : ''}`} onClick={() => setEditorTab('preview')}><Eye className="icon-14" aria-hidden="true"/>Preview</button>
+                  </div>
+                </div>
+                {editorTab === 'preview' ? (
+                  <div className="auto-editor-preview" dangerouslySetInnerHTML={{ __html: previewHtml || '<p class="muted">Nothing to preview.</p>' }} />
+                ) : (
+                  <Textarea rows={18} value={editor.content} onChange={e => setEditorField('content', e.target.value)} placeholder="Write Markdown content..." />
+                )}
+              </section>
+
+              <section className="auto-editor-section">
+                <div className="auto-editor-section-head">
+                  <h3 className="auto-editor-section-title">FAQ</h3>
+                  <div className="auto-inline-row">
+                    <button type="button" className="button ghost small" onClick={() => suggestField('faq')} disabled={!!editorBusy}>{editorBusy === 'ai-faq' ? '...' : 'Suggest with AI'}</button>
+                    <button type="button" className="button ghost small" onClick={() => setEditorField('faq', [...(editor.faq || []), { q: '', a: '' }])}><Plus className="icon-14" aria-hidden="true"/>Add</button>
+                  </div>
+                </div>
+                {(editor.faq || []).length === 0 && <p className="muted small">No FAQ items.</p>}
+                {(editor.faq || []).map((item, idx) => (
+                  <div key={idx} className="auto-faq-item">
+                    <Input value={item.q} onChange={e => { const next = [...editor.faq]; next[idx] = { ...next[idx], q: e.target.value }; setEditorField('faq', next) }} placeholder={`Question ${idx + 1}`} />
+                    <Textarea rows={2} value={item.a} onChange={e => { const next = [...editor.faq]; next[idx] = { ...next[idx], a: e.target.value }; setEditorField('faq', next) }} placeholder="Answer" />
+                    <button type="button" className="button ghost small danger" onClick={() => setEditorField('faq', editor.faq.filter((_, i) => i !== idx))}>Remove</button>
+                  </div>
+                ))}
+              </section>
+
+              <section className="auto-editor-section">
+                <h3 className="auto-editor-section-title">Publishing</h3>
+                <FormGrid>
+                  <Field label="Status" htmlFor="edit-status">
+                    <Select id="edit-status" value={editor.status} onChange={e => setEditorField('status', e.target.value)}>
+                      {POST_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+                    </Select>
+                  </Field>
+                  <Field label="Publish date & time (IST)" htmlFor="edit-published-at">
+                    <Input id="edit-published-at" type="datetime-local" value={editor.published_at || ''} onChange={e => setEditorField('published_at', e.target.value)} />
+                  </Field>
+                </FormGrid>
+                <label className="auto-missing-toggle"><input type="checkbox" checked={!!editor.noindex} onChange={e => setEditorField('noindex', e.target.checked)} /><span>Hide from Google (noindex)</span></label>
+              </section>
+
+              <section className="auto-editor-section">
+                <div className="auto-editor-section-head">
+                  <h3 className="auto-editor-section-title">Versions</h3>
+                  <span className="muted small">Last {REVISION_LIMIT} saved snapshots</span>
+                </div>
+                {revisions.length === 0 ? <p className="muted small">No saved revisions yet (created on next save).</p> : (
+                  <div className="auto-revisions">
+                    {revisions.map(rev => (
+                      <div key={rev.id} className="auto-revision-row">
+                        <span>{formatDateTime(rev.created_at)}</span>
+                        <button type="button" className="button ghost small" onClick={() => revertToRevision(rev)}><RotateCcw className="icon-14" aria-hidden="true"/>Revert</button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
+
+            <div className="auto-editor-footer">
+              <button type="button" className="button ghost danger" onClick={() => setConfirmDeletePost(editor)} disabled={!!editorBusy}>Delete</button>
+              <div className="auto-editor-footer-right">
+                <button type="button" className="button ghost" onClick={requestCloseEditor} disabled={!!editorBusy}>Cancel</button>
+                {editor.status !== 'published' && <button type="button" className="button secondary" onClick={() => savePost('publish')} disabled={!!editorBusy || !editorDirty}>{editorBusy === 'publish' ? 'Saving...' : 'Save and publish'}</button>}
+                <button type="button" className="button" onClick={() => savePost('save')} disabled={!!editorBusy || !editorDirty}>{editorBusy === 'save' ? 'Saving...' : 'Save changes'}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
+}
+
+function CheckPill() {
+  return <span className="auto-notice-dot" aria-hidden="true" />
 }

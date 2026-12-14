@@ -33,7 +33,7 @@ const STOP_WORDS = new Set([
 
 const FIELD_TASKS = new Set([
   'title', 'slug', 'meta_title', 'meta_description', 'excerpt',
-  'tags', 'alt_text', 'faq', 'category',
+  'tags', 'alt_text', 'faq', 'category', 'focus_keyword',
 ])
 
 function json(body: Json, status = 200): Response {
@@ -546,6 +546,7 @@ function fieldPrompt(body: Json): string {
     '- alt_text: 5-15 words describing a cover image.',
     '- faq: 3-5 question and answer pairs with 2-4 line answers.',
     '- category: exactly one value from allowed categories.',
+    '- focus_keyword: 2-6 words, the main search phrase for this post.',
     'Return JSON with exactly this shape: {"value":"..."} or {"value":[...]} for tags and faq.',
     str(body.content) ? `Article context:\n${str(body.content).slice(0, 9000)}` : '',
   ].filter(Boolean).join('\n')
@@ -794,6 +795,10 @@ async function runTask(body: Json): Promise<Json> {
       } else if (field === 'category') {
         value = pickCategory(value, categories)
         if (!value) throw new Error('AI did not return a valid category')
+      } else if (field === 'focus_keyword') {
+        value = clamp(value, 80)
+        const wc = countWords(value)
+        if (wc < 2 || wc > 6) throw new Error('AI did not return a valid 2-6 word focus keyword')
       }
       if (value === undefined || value === null || value === '') throw new Error('AI did not return a value')
       return { value }
