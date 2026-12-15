@@ -167,7 +167,7 @@ function renderPage(options) {
 
   var footer = [
     '<footer class="site-footer">',
-    '<p>© 2026 Sachin Moun · Digital Marketing with AI · <a href="/blog">Blog</a></p>',
+    '<p>© 2026 Sachin Moun · Digital Marketing with AI · <a href="/blog">Blog</a> · <a href="/privacy.html">Privacy Policy</a></p>',
     '</footer>'
   ].join('');
 
