@@ -60,7 +60,7 @@ The blog editor can post to Blogger through the `blogger-publish` Supabase Edge 
    - `BLOGGER_BLOG_ID`
    - `SITE_URL` (example: `https://sachin-moun.vercel.app`)
    - `ADMIN_EMAIL` (same admin-only check as other functions)
-3. Deploy/paste the function `supabase/functions/blogger-publish/index.ts` in Supabase dashboard. `verify_jwt = true` is set in `supabase/config.toml`.
+3. Deploy/paste the function `supabase/functions/blogger-publish/index.ts` in Supabase dashboard. `verify_jwt = false` is set in `supabase/config.toml` (function khud token verify karti hai), isse gateway ka generic 401 nahi aayega.
 4. In Admin → Settings, use **Blogger connection → Test connection** to confirm the blog name/URL.
 5. In the blog editor, save the post once (this also saves `content_html`), then use the **Blogger** card to post/update.
 

@@ -73,17 +73,44 @@ export default function Settings({ user, notify }) {
     setBloggerError('')
     setBloggerResult(null)
     try {
-      const { data, error } = await supabase.functions.invoke('blogger-publish', { body: { action: 'test' } })
-      if (error) {
-        let message = error?.message || 'Could not connect to Blogger.'
-        try {
-          const payload = await error?.context?.json?.()
-          if (payload?.message) message = payload.message
-        } catch { /* ignore */ }
-        throw new Error(message)
+      const { data: sessionData } = await supabase.auth.getSession()
+      let session = sessionData?.session
+      if (!session?.access_token) throw new Error('Please log in again (no_session).')
+
+      const call = async (token) => {
+        const url = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/blogger-publish`
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action: 'test' }),
+        })
+        const text = await res.text()
+        let payload = null
+        try { payload = text ? JSON.parse(text) : null } catch { payload = null }
+        return { res, payload, text }
       }
-      if (!data || data.ok !== true) throw new Error(data?.message || 'Could not connect to Blogger.')
-      setBloggerResult(data.data || {})
+
+      let { res, payload } = await call(session.access_token)
+      if (res.status === 401 || payload?.reason === 'bad_token' || payload?.reason === 'no_token') {
+        const refreshed = await supabase.auth.refreshSession()
+        const nextToken = refreshed.data?.session?.access_token
+        if (nextToken) ({ res, payload } = await call(nextToken))
+      }
+
+      if (payload && payload.ok === true) {
+        setBloggerResult(payload.data || {})
+        return
+      }
+
+      const message =
+        (payload && (payload.message || payload.error || payload.msg)) ||
+        (res.status === 401 ? 'Login check fail hua (401). Supabase Dashboard me blogger-publish function open karo: latest code paste karo, Verify JWT OFF karo, fir Deploy/Save karo. Phir yahan dobara Test connection dabao.' : '') ||
+        `Could not connect to Blogger (HTTP ${res.status}).`
+      throw new Error(message)
     } catch (err) {
       setBloggerError(err?.message || 'Could not connect to Blogger.')
     } finally {

@@ -296,14 +296,29 @@ function localInputToIso(value) {
   return istLocalToUtcIso(dateStr, timeStr)
 }
 
-async function invokeAI(body) {
-  const { data, error } = await supabase.functions.invoke('ai-generate', { body })
-  if (error) {
-    let message = ''
-    try { const payload = await error?.context?.json?.(); message = payload?.message || payload?.error || '' } catch { /* ignore */ }
-    if (!message) message = error?.message || ''
-    throw new Error(message || 'AI request failed')
+async function invokeAuthedFunction(name, body) {
+  const { data: sessionData } = await supabase.auth.getSession()
+  let session = sessionData?.session
+  if (!session?.access_token) throw new Error('Please log in again (no_session).')
+  const invoke = (token) => supabase.functions.invoke(name, { body, headers: { Authorization: `Bearer ${token}` } })
+  let { data, error } = await invoke(session.access_token)
+  let payload = null
+  if (error) { try { payload = await error?.context?.json?.() } catch { /* ignore */ } }
+  if ((payload?.reason === 'bad_token' || payload?.reason === 'no_token') && session.refresh_token) {
+    const refreshed = await supabase.auth.refreshSession()
+    const nextToken = refreshed.data?.session?.access_token
+    if (nextToken) { ({ data, error } = await invoke(nextToken)); payload = null }
   }
+  if (error) {
+    let message = error?.message || 'Request failed.'
+    try { const p = payload || await error?.context?.json?.(); if (p?.message) message = p.message; else if (p?.error) message = p.error } catch { /* ignore */ }
+    throw new Error(message)
+  }
+  return data
+}
+
+async function invokeAI(body) {
+  const data = await invokeAuthedFunction('ai-generate', body)
   if (!data || data.ok !== true) throw new Error(data?.message || data?.error || 'AI request failed')
   return data.data || {}
 }

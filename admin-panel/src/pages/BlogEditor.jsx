@@ -215,17 +215,45 @@ function rangeState(value, min, max) {
   return near ? 'warn' : 'bad'
 }
 
-async function invokeAI(body) {
-  const { data, error } = await supabase.functions.invoke('ai-generate', { body })
+async function invokeAuthedFunction(name, body) {
+  const { data: sessionData } = await supabase.auth.getSession()
+  let session = sessionData?.session
+  if (!session?.access_token) throw new Error('Please log in again (no_session).')
+
+  const invoke = (token) => supabase.functions.invoke(name, {
+    body,
+    headers: { Authorization: `Bearer ${token}` },
+  })
+
+  let { data, error } = await invoke(session.access_token)
+  let payload = null
   if (error) {
-    let message = ''
-    try {
-      const payload = await error?.context?.json?.()
-      message = payload?.message || payload?.error || ''
-    } catch { /* ignore unreadable error body */ }
-    if (!message) message = error?.message || ''
-    throw new Error(message || 'AI request failed, try again')
+    try { payload = await error?.context?.json?.() } catch { /* ignore */ }
   }
+
+  if ((payload?.reason === 'bad_token' || payload?.reason === 'no_token') && session.refresh_token) {
+    const refreshed = await supabase.auth.refreshSession()
+    const nextToken = refreshed.data?.session?.access_token
+    if (nextToken) {
+      ({ data, error } = await invoke(nextToken))
+      payload = null
+    }
+  }
+
+  if (error) {
+    let message = error?.message || 'Request failed.'
+    try {
+      const p = payload || await error?.context?.json?.()
+      if (p?.message) message = p.message
+      else if (p?.error) message = p.error
+    } catch { /* ignore */ }
+    throw new Error(message)
+  }
+  return data
+}
+
+async function invokeAI(body) {
+  const data = await invokeAuthedFunction('ai-generate', body)
   if (!data || data.ok !== true) throw new Error(data?.message || data?.error || 'AI request failed, try again')
   return data.data || {}
 }
@@ -1678,15 +1706,7 @@ export default function BlogEditor({ id, notify }) {
     if (!ok) return
     setBloggerBusy(true)
     try {
-      const { data, error } = await supabase.functions.invoke('blogger-publish', { body: { action: 'publish', post_id: id } })
-      if (error) {
-        let message = error?.message || 'Could not post to Blogger.'
-        try {
-          const payload = await error?.context?.json?.()
-          if (payload?.message) message = payload.message
-        } catch { /* ignore */ }
-        throw new Error(message)
-      }
+      const data = await invokeAuthedFunction('blogger-publish', { action: 'publish', post_id: id })
       if (!data || data.ok !== true) throw new Error(data?.message || 'Could not post to Blogger.')
       const patch = {
         blogger_post_id: data.data?.blogger_post_id || form.blogger_post_id || null,

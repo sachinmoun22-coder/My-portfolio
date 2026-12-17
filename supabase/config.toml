@@ -1,10 +1,10 @@
 project_id = "qiwplbvrbhvgojtcckug"
 
 [functions.ai-generate]
-verify_jwt = true
+verify_jwt = false
 
 [functions.auto-blog]
 verify_jwt = false
 
 [functions.blogger-publish]
-verify_jwt = true
+verify_jwt = false
