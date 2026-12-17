@@ -5,3 +5,6 @@ verify_jwt = true
 
 [functions.auto-blog]
 verify_jwt = false
+
+[functions.blogger-publish]
+verify_jwt = true

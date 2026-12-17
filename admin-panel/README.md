@@ -48,3 +48,20 @@ The Auto Blog page queues topics and lets the `auto-blog` Edge Function publish 
    ```sql
    select public.run_auto_blog_if_due();
    ```
+
+## Blogger setup
+The blog editor can post to Blogger through the `blogger-publish` Supabase Edge Function.
+
+1. Run your Blogger SQL update (you said you already created the columns/tables) so `blog_posts` has the Blogger fields.
+2. Set these Edge Function secrets in Supabase (no real values in code/.env):
+   - `GOOGLE_CLIENT_ID`
+   - `GOOGLE_CLIENT_SECRET`
+   - `GOOGLE_REFRESH_TOKEN`
+   - `BLOGGER_BLOG_ID`
+   - `SITE_URL` (example: `https://sachin-moun.vercel.app`)
+   - `ADMIN_EMAIL` (same admin-only check as other functions)
+3. Deploy/paste the function `supabase/functions/blogger-publish/index.ts` in Supabase dashboard. `verify_jwt = true` is set in `supabase/config.toml`.
+4. In Admin → Settings, use **Blogger connection → Test connection** to confirm the blog name/URL.
+5. In the blog editor, save the post once (this also saves `content_html`), then use the **Blogger** card to post/update.
+
+Notes: the function never logs or returns secrets. If Google returns `invalid_grant`, create a new refresh token and update `GOOGLE_REFRESH_TOKEN`.

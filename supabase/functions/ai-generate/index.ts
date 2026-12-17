@@ -43,12 +43,59 @@ function json(body: Json, status = 200): Response {
   })
 }
 
-function fail(message: string, status = 400): Response {
-  return json({ ok: false, error: message }, status)
+function fail(message: string, reason = 'error', status = 200): Response {
+  return json({ ok: false, message, reason }, status)
 }
 
 function str(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+function getBearerToken(req: Request): string {
+  const header = req.headers.get('Authorization') || req.headers.get('authorization') || ''
+  const match = header.match(/^Bearer\s+(.+)$/i)
+  return match ? match[1].trim() : ''
+}
+
+async function fetchJson(url: string, init: RequestInit): Promise<{ res: Response; data: any; text: string }> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20000)
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal })
+    const text = await res.text()
+    let data: any = null
+    try { data = text ? JSON.parse(text) : null } catch { data = null }
+    return { res, data, text }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function verifyAdmin(req: Request): Promise<{ ok: true; email: string } | { ok: false; message: string; reason: string }> {
+  const token = getBearerToken(req)
+  if (!token) return { ok: false, reason: 'no_token', message: 'Please log in again (no_token).' }
+
+  const adminEmail = str(Deno.env.get('ADMIN_EMAIL')).toLowerCase()
+  if (!adminEmail) return { ok: false, reason: 'no_admin_email_secret', message: 'Admin email is not set on the server (no_admin_email_secret).' }
+
+  const supabaseUrl = str(Deno.env.get('SUPABASE_URL')).replace(/\/+$/, '')
+  const apikey = str(req.headers.get('apikey')) || str(Deno.env.get('SUPABASE_ANON_KEY'))
+  if (!supabaseUrl || !apikey) return { ok: false, reason: 'bad_token', message: 'Server auth config is missing (bad_token).' }
+
+  const { res, data } = await fetchJson(`${supabaseUrl}/auth/v1/user`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      apikey,
+    },
+  })
+  if (res.status !== 200) return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+
+  const email = str((data as Json)?.email).toLowerCase()
+  if (!email || email !== adminEmail) {
+    return { ok: false, reason: 'email_mismatch', message: 'This account is not the admin (email_mismatch).' }
+  }
+  return { ok: true, email }
 }
 
 function clamp(value: unknown, max: number): string {
@@ -245,28 +292,10 @@ function jsonSafe(value: unknown): string {
   }
 }
 
-function base64UrlDecode(input: string): string {
-  let value = input.replace(/-/g, '+').replace(/_/g, '/')
-  while (value.length % 4) value += '='
-  return atob(value)
-}
 
-function callerEmail(req: Request): string | null {
-  const header = req.headers.get('Authorization') || req.headers.get('authorization') || ''
-  const token = header.replace(/^Bearer\s+/i, '')
-  const parts = token.split('.')
-  if (parts.length < 2) return null
-  try {
-    const payload = JSON.parse(base64UrlDecode(parts[1])) as Json
-    return str(payload.email) || null
-  } catch {
-    return null
-  }
-}
 
-function rateLimitHit(req: Request, email: string | null): boolean {
-  const forwarded = req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || 'unknown'
-  const key = email ? `email:${email.toLowerCase()}` : `ip:${forwarded.split(',')[0].trim()}`
+function rateLimitHit(email: string): boolean {
+  const key = `email:${email.toLowerCase()}`
   const now = Date.now()
   const recent = (rateBuckets.get(key) || []).filter(stamp => now - stamp < RATE_WINDOW_MS)
   if (recent.length >= RATE_LIMIT) {
@@ -902,39 +931,46 @@ async function runTask(body: Json): Promise<Json> {
   }
 }
 
-Deno.serve(async req => {
+Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders })
   }
+
+  let body: Json = {}
+  if (req.method === 'POST') {
+    try {
+      const raw = await req.json()
+      body = (raw && typeof raw === 'object') ? raw as Json : {}
+    } catch {
+      body = {}
+    }
+  }
+  const task = str(body.task || 'full_draft').toLowerCase()
+
   if (req.method !== 'POST') {
-    return fail('Method not allowed', 405)
+    console.log('[ai-generate]', { action: task, reason: 'method_not_allowed' })
+    return fail('Use POST (method_not_allowed).', 'method_not_allowed')
   }
 
-  const adminEmail = str(Deno.env.get('ADMIN_EMAIL')).toLowerCase()
-  let email: string | null = null
-  if (adminEmail) {
-    email = callerEmail(req)
-    if (!email) return fail('Sign in to use AI', 401)
-    if (email.toLowerCase() !== adminEmail) return fail('Only the site admin can use AI', 403)
+  const auth = await verifyAdmin(req)
+  if (!auth.ok) {
+    console.log('[ai-generate]', { action: task, reason: auth.reason })
+    return fail(auth.message, auth.reason)
   }
+  const email = auth.email
 
-  if (rateLimitHit(req, email)) {
-    return fail('Free limit reached: 60 AI requests per 10 minutes. Please wait and try again.', 429)
-  }
-
-  let body: Json
-  try {
-    const raw = await req.json()
-    body = (raw && typeof raw === 'object') ? raw as Json : {}
-  } catch {
-    return fail('Invalid request body')
+  if (rateLimitHit(email)) {
+    console.log('[ai-generate]', { action: task, reason: 'rate_limited' })
+    return fail('Free limit reached: 60 AI requests per 10 minutes. Please wait and try again (rate_limited).', 'rate_limited')
   }
 
   try {
     const data = await runTask(body)
+    console.log('[ai-generate]', { action: task, reason: 'ok' })
     return json({ ok: true, data })
   } catch (err) {
     const message = err instanceof Error ? err.message : 'AI request failed'
-    return fail(message, 500)
+    console.log('[ai-generate]', { action: task, reason: 'error' })
+    return fail(`${message} (error)`, 'error')
   }
 })

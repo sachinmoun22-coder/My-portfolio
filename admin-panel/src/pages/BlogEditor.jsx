@@ -98,6 +98,7 @@ const blank = {
   slug: '',
   excerpt: '',
   content: '',
+  content_html: '',
   cover_image_url: '',
   cover_alt: '',
   category: '',
@@ -118,7 +119,15 @@ const blank = {
   facts_checked: false,
   checklist: {},
   internal_links: [],
-  noindex: false
+  noindex: false,
+  post_to_blogger: false,
+  blogger_mode: 'teaser',
+  blogger_draft: true,
+  blogger_is_live: false,
+  blogger_post_id: '',
+  blogger_url: '',
+  blogger_synced_at: null,
+  blogger_error: ''
 }
 
 function toLocalInput(value) {
@@ -149,6 +158,7 @@ function rowToForm(row) {
     slug: row.slug || '',
     excerpt: row.excerpt || '',
     content: row.content || '',
+    content_html: row.content_html || '',
     cover_image_url: row.cover_image_url || '',
     cover_alt: row.cover_alt || '',
     category: row.category || '',
@@ -169,7 +179,15 @@ function rowToForm(row) {
     facts_checked: !!row.facts_checked,
     checklist: cleanChecklist(row.checklist),
     internal_links: Array.isArray(row.internal_links) ? row.internal_links : [],
-    noindex: !!row.noindex
+    noindex: !!row.noindex,
+    post_to_blogger: !!row.post_to_blogger,
+    blogger_mode: row.blogger_mode === 'full' ? 'full' : 'teaser',
+    blogger_draft: row.blogger_draft !== false,
+    blogger_is_live: !!row.blogger_is_live,
+    blogger_post_id: row.blogger_post_id || '',
+    blogger_url: row.blogger_url || '',
+    blogger_synced_at: row.blogger_synced_at || null,
+    blogger_error: row.blogger_error || ''
   }
 }
 
@@ -200,22 +218,15 @@ function rangeState(value, min, max) {
 async function invokeAI(body) {
   const { data, error } = await supabase.functions.invoke('ai-generate', { body })
   if (error) {
-    const status = error?.context?.status || error?.status
     let message = ''
     try {
       const payload = await error?.context?.json?.()
-      message = payload?.error || payload?.message || ''
+      message = payload?.message || payload?.error || ''
     } catch { /* ignore unreadable error body */ }
     if (!message) message = error?.message || ''
-    if (status === 404 || /not found|failed to send/i.test(message)) {
-      throw new Error('AI function is not deployed yet in Supabase')
-    }
-    if (status === 429 && !isLimitError(message)) {
-      message = 'Free limit reached: 60 AI requests per 10 minutes. Please wait and try again.'
-    }
     throw new Error(message || 'AI request failed, try again')
   }
-  if (!data || data.ok !== true) throw new Error(data?.error || 'AI request failed, try again')
+  if (!data || data.ok !== true) throw new Error(data?.message || data?.error || 'AI request failed, try again')
   return data.data || {}
 }
 
@@ -360,6 +371,7 @@ export default function BlogEditor({ id, notify }) {
   const [factsBusy, setFactsBusy] = useState(false)
   const [candidatePosts, setCandidatePosts] = useState([])
   const [briefMissing, setBriefMissing] = useState([])
+  const [bloggerBusy, setBloggerBusy] = useState(false)
 
   const contentRef = useRef(null)
   const coverInputRef = useRef(null)
@@ -1527,10 +1539,13 @@ export default function BlogEditor({ id, notify }) {
       publishedAt = form.published_at ? new Date(form.published_at).toISOString() : null
     }
     const faq = cleanFaq(form.faq)
+    const contentForSave = typeof overrides.content === 'string' ? overrides.content : form.content
+    const contentHtml = DOMPurify.sanitize(marked.parse(contentForSave || ''))
     const basePayload = {
       title,
       excerpt: form.excerpt || null,
       content: form.content,
+      content_html: contentHtml,
       cover_image_url: form.cover_image_url || null,
       cover_alt: form.cover_alt || null,
       category: form.category || null,
@@ -1552,6 +1567,9 @@ export default function BlogEditor({ id, notify }) {
       checklist: cleanChecklist(form.checklist),
       internal_links: Array.isArray(form.internal_links) ? form.internal_links : [],
       noindex: Boolean(form.noindex),
+      post_to_blogger: Boolean(form.post_to_blogger),
+      blogger_mode: form.blogger_mode === 'full' ? 'full' : 'teaser',
+      blogger_draft: form.blogger_draft !== false,
       ...overrides
     }
 
@@ -1585,7 +1603,13 @@ export default function BlogEditor({ id, notify }) {
         reading_time: readTime,
         faq,
         facts: factsList,
-        facts_checked: Boolean(factsChecked)
+        facts_checked: Boolean(factsChecked),
+        content_html: contentHtml,
+        blogger_post_id: data?.blogger_post_id || form.blogger_post_id || '',
+        blogger_url: data?.blogger_url || form.blogger_url || '',
+        blogger_is_live: data?.blogger_is_live ?? form.blogger_is_live ?? false,
+        blogger_synced_at: data?.blogger_synced_at || form.blogger_synced_at || null,
+        blogger_error: data?.blogger_error ?? form.blogger_error ?? ''
       }
       setForm(savedForm)
       setImageUrlInput(savedForm.cover_image_url || '')
@@ -1627,6 +1651,65 @@ export default function BlogEditor({ id, notify }) {
       return
     }
     save(nextStatus)
+  }
+
+  const bloggerLiveReady = form.status === 'published' || (form.status === 'scheduled' && Number.isFinite(scheduledTime) && scheduledTime <= Date.now())
+  const canPostToBlogger = Boolean(id) && bloggerLiveReady && !dirty && !form.noindex && !bloggerBusy && !saving
+  const bloggerButtonLabel = form.blogger_post_id ? 'Update on Blogger' : 'Post to Blogger now'
+
+  const postToBlogger = async () => {
+    if (!id) {
+      notify?.('Save the post first', 'error')
+      return
+    }
+    if (form.noindex) {
+      notify?.('Turn off "Hide from Google" before posting to Blogger', 'error')
+      return
+    }
+    if (!bloggerLiveReady) {
+      notify?.('Publish the post first (or wait for schedule time)', 'error')
+      return
+    }
+    if (dirty) {
+      notify?.('Save your changes before posting to Blogger', 'error')
+      return
+    }
+    const ok = window.confirm(form.blogger_post_id ? 'Update this post on Blogger?' : 'Post this blog to Blogger now?')
+    if (!ok) return
+    setBloggerBusy(true)
+    try {
+      const { data, error } = await supabase.functions.invoke('blogger-publish', { body: { action: 'publish', post_id: id } })
+      if (error) {
+        let message = error?.message || 'Could not post to Blogger.'
+        try {
+          const payload = await error?.context?.json?.()
+          if (payload?.message) message = payload.message
+        } catch { /* ignore */ }
+        throw new Error(message)
+      }
+      if (!data || data.ok !== true) throw new Error(data?.message || 'Could not post to Blogger.')
+      const patch = {
+        blogger_post_id: data.data?.blogger_post_id || form.blogger_post_id || null,
+        blogger_url: data.data?.blogger_url || form.blogger_url || null,
+        blogger_is_live: !!data.data?.blogger_is_live,
+        blogger_synced_at: new Date().toISOString(),
+        blogger_error: null
+      }
+      setForm(current => ({ ...current, ...patch, blogger_post_id: patch.blogger_post_id || '', blogger_url: patch.blogger_url || '' }))
+      setBaseline(prev => {
+        try {
+          const base = JSON.parse(prev)
+          return JSON.stringify({ ...base, ...patch, blogger_post_id: patch.blogger_post_id || '', blogger_url: patch.blogger_url || '' })
+        } catch { return prev }
+      })
+      notify?.(patch.blogger_is_live ? 'Posted to Blogger' : 'Saved as draft on Blogger')
+    } catch (err) {
+      const message = err?.message || 'Could not post to Blogger.'
+      setForm(current => ({ ...current, blogger_error: message }))
+      notify?.(message, 'error')
+    } finally {
+      setBloggerBusy(false)
+    }
   }
 
   if (loading) return <Spinner label="Loading post..."/>
@@ -2216,6 +2299,78 @@ export default function BlogEditor({ id, notify }) {
                   <span/>
                 </button>
               </div>
+            </div>
+          </FormCard>
+
+          <FormCard title="Blogger" description="Send this post to your Blogger blog (optional).">
+            <div className="editor-stack">
+              <div className="switch-row">
+                <div>
+                  <span className="switch-label">Also post this blog to Blogger</span>
+                  <p className="form-hint">Off by default. Your website post stays the same.</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={!!form.post_to_blogger}
+                  aria-label="Also post this blog to Blogger"
+                  className={`switch${form.post_to_blogger ? ' on' : ''}`}
+                  onClick={() => update('post_to_blogger', !form.post_to_blogger)}
+                >
+                  <span/>
+                </button>
+              </div>
+
+              <Field label="Blogger version" htmlFor="blogger-mode">
+                <Select id="blogger-mode" value={form.blogger_mode} onChange={e => update('blogger_mode', e.target.value)} disabled={!form.post_to_blogger}>
+                  <option value="teaser">Short version with link (recommended)</option>
+                  <option value="full">Full post with link back</option>
+                </Select>
+              </Field>
+
+              <div className="switch-row">
+                <div>
+                  <span className="switch-label">Send as draft on Blogger</span>
+                  <p className="form-hint">ON by default. Turn off to publish on Blogger.</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={form.blogger_draft !== false}
+                  aria-label="Send as draft on Blogger"
+                  className={`switch${form.blogger_draft !== false ? ' on' : ''}`}
+                  onClick={() => update('blogger_draft', form.blogger_draft === false)}
+                  disabled={!form.post_to_blogger}
+                >
+                  <span/>
+                </button>
+              </div>
+
+              <div className="blogger-status">
+                <span className={`status-pill ${form.blogger_post_id ? (form.blogger_is_live ? 'published' : 'scheduled') : 'draft'}`}>
+                  {form.blogger_post_id ? (form.blogger_is_live ? 'Live on Blogger' : 'Draft on Blogger') : 'Not posted yet'}
+                </span>
+                {form.blogger_synced_at && <span className="cell-muted">Synced {formatSaved(form.blogger_synced_at)}</span>}
+              </div>
+              {form.blogger_url && (
+                <a href={form.blogger_url} target="_blank" rel="noopener noreferrer" className="card-action-link">
+                  <ExternalLink className="icon-16"/>Open on Blogger
+                </a>
+              )}
+              {form.blogger_error && <p className="form-hint field-error">{form.blogger_error}</p>}
+
+              <div className="editor-actions">
+                <button
+                  type="button"
+                  className="button secondary"
+                  onClick={postToBlogger}
+                  disabled={!canPostToBlogger || !form.post_to_blogger}
+                  title={!id ? 'Save the post first' : dirty ? 'Save your changes first' : !bloggerLiveReady ? 'Post must be live first' : form.noindex ? 'Turn off "Hide from Google" first' : !form.post_to_blogger ? 'Turn on "Also post this blog to Blogger"' : undefined}
+                >
+                  {bloggerBusy ? 'Posting...' : bloggerButtonLabel}
+                </button>
+              </div>
+              <p className="settings-note">This button only works when the post is live, saved, and not hidden from Google.</p>
             </div>
           </FormCard>
 

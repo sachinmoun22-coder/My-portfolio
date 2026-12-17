@@ -10,6 +10,9 @@ export default function Settings({ user, notify }) {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [bloggerBusy, setBloggerBusy] = useState(false)
+  const [bloggerResult, setBloggerResult] = useState(null)
+  const [bloggerError, setBloggerError] = useState('')
 
   const load = async () => {
     try {
@@ -65,6 +68,29 @@ export default function Settings({ user, notify }) {
     }
   }
 
+  const testBlogger = async () => {
+    setBloggerBusy(true)
+    setBloggerError('')
+    setBloggerResult(null)
+    try {
+      const { data, error } = await supabase.functions.invoke('blogger-publish', { body: { action: 'test' } })
+      if (error) {
+        let message = error?.message || 'Could not connect to Blogger.'
+        try {
+          const payload = await error?.context?.json?.()
+          if (payload?.message) message = payload.message
+        } catch { /* ignore */ }
+        throw new Error(message)
+      }
+      if (!data || data.ok !== true) throw new Error(data?.message || 'Could not connect to Blogger.')
+      setBloggerResult(data.data || {})
+    } catch (err) {
+      setBloggerError(err?.message || 'Could not connect to Blogger.')
+    } finally {
+      setBloggerBusy(false)
+    }
+  }
+
   return (
     <div>
       <div className="page-header"><div className="page-heading"><p className="eyebrow">Site</p><h2>Settings</h2><p>Manage your admin account and the content shown on your site.</p></div></div>
@@ -86,6 +112,19 @@ export default function Settings({ user, notify }) {
             <Field label="Footer text"><input value={content.footer_text || ''} onChange={e => set('footer_text', e.target.value)} className={inputClass}/></Field>
             <div><button disabled={busy} className="button primary"><Icon name="check" className="icon-16"/>Save profile</button></div>
           </form>
+          <div className="card settings-card">
+            <div className="settings-heading"><span className="settings-icon"><Icon name="newspaper" className="icon-20"/></span><div><h3>Blogger connection</h3><p>Check if your Blogger account is connected</p></div></div>
+            <p className="settings-note">This calls the <code>blogger-publish</code> function and reads your blog info from Google.</p>
+            <div><button type="button" className="button secondary" onClick={testBlogger} disabled={bloggerBusy}>{bloggerBusy ? 'Checking...' : 'Test connection'}</button></div>
+            {bloggerError && <p className="form-hint field-error">{bloggerError}</p>}
+            {bloggerResult && (
+              <div className="blogger-test-result">
+                <p><strong>Blog name:</strong> {bloggerResult.name || '—'}</p>
+                <p><strong>Blog URL:</strong> {bloggerResult.url ? <a href={bloggerResult.url} target="_blank" rel="noopener noreferrer" className="card-action-link">{bloggerResult.url}</a> : '—'}</p>
+                <p><strong>Total posts:</strong> {Number.isFinite(Number(bloggerResult.posts_total)) ? bloggerResult.posts_total : '—'}</p>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

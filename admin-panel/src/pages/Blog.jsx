@@ -79,6 +79,7 @@ export default function Blog({ notify }) {
         slug: copySlug(row.slug),
         excerpt: row.excerpt || null,
         content: row.content || '',
+        content_html: row.content_html || null,
         cover_image_url: row.cover_image_url || null,
         cover_alt: row.cover_alt || null,
         category: row.category || null,
@@ -222,7 +223,10 @@ export default function Blog({ notify }) {
                           <div className="blog-title-cell">
                             <span className="table-title">{displayTitle(row.title) || 'Untitled'}</span>
                             <span className="blog-slug">/blog/{row.slug}</span>
-                            {row.noindex && <span className="status-pill warning blog-flags">Hidden from Google</span>}
+                            <div className="blog-badge-row">
+                              {row.noindex && <span className="status-pill warning blog-flags">Hidden from Google</span>}
+                              {row.blogger_post_id && <span className={`status-pill ${row.blogger_is_live ? 'published' : 'scheduled'} blog-flags`}>Blogger {row.blogger_is_live ? 'Live' : 'Draft'}</span>}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -256,6 +260,7 @@ export default function Blog({ notify }) {
                     <div className="blog-card-badges">
                       <span className={`status-pill seo-score-pill ${score === 15 ? 'success' : score >= 10 ? 'warning' : 'danger'}`}>SEO {score}/15</span>
                       {row.noindex && <span className="status-pill warning">Hidden from Google</span>}
+                      {row.blogger_post_id && <span className={`status-pill ${row.blogger_is_live ? 'published' : 'scheduled'}`}>Blogger {row.blogger_is_live ? 'Live' : 'Draft'}</span>}
                     </div>
                     <div className="blog-card-meta">
                       {row.category ? <span className="tag">{row.category}</span> : <span className="cell-muted">Uncategorized</span>}

@@ -948,3 +948,8 @@ a { color: inherit; }
 @media (max-width: 900px) {
   .auto-image-cell, .auto-topic-cell, .auto-schedule-cell { min-width: 160px; }
 }
+
+.blog-badge-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.blogger-status { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.blogger-test-result { display: grid; gap: 6px; font-size: 14px; }
+.blogger-test-result p { margin: 0; }

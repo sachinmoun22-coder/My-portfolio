@@ -300,10 +300,11 @@ async function invokeAI(body) {
   const { data, error } = await supabase.functions.invoke('ai-generate', { body })
   if (error) {
     let message = ''
-    try { const payload = await error?.context?.json?.(); message = payload?.error || payload?.message || '' } catch { /* ignore */ }
-    throw new Error(message || error.message || 'AI request failed')
+    try { const payload = await error?.context?.json?.(); message = payload?.message || payload?.error || '' } catch { /* ignore */ }
+    if (!message) message = error?.message || ''
+    throw new Error(message || 'AI request failed')
   }
-  if (!data || data.ok !== true) throw new Error(data?.error || 'AI request failed')
+  if (!data || data.ok !== true) throw new Error(data?.message || data?.error || 'AI request failed')
   return data.data || {}
 }
 
