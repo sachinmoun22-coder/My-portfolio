@@ -35,30 +35,45 @@ function getBearerToken(req: Request): string {
   return match ? match[1].trim() : ''
 }
 
+function decodeJwtPayload(token: string): Json | null {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const json = atob(padded)
+    const data = JSON.parse(json)
+    return data && typeof data === 'object' ? data as Json : null
+  } catch {
+    return null
+  }
+}
+
 async function verifyAdmin(req: Request): Promise<{ ok: true; email: string } | { ok: false; message: string; reason: string }> {
   const token = getBearerToken(req)
   if (!token) return { ok: false, reason: 'no_token', message: 'Please log in again (no_token).' }
 
-  const adminEmail = str(Deno.env.get('ADMIN_EMAIL')).toLowerCase()
-  if (!adminEmail) return { ok: false, reason: 'no_admin_email_secret', message: 'Admin email is not set on the server (no_admin_email_secret).' }
+  const payload = decodeJwtPayload(token)
+  const exp = typeof payload?.exp === 'number' ? payload.exp : NaN
+  if (!payload || !Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+  }
 
-  const supabaseUrl = str(Deno.env.get('SUPABASE_URL')).replace(/\/+$/, '')
-  const apikey = str(req.headers.get('apikey')) || str(Deno.env.get('SUPABASE_ANON_KEY'))
-  if (!supabaseUrl || !apikey) return { ok: false, reason: 'bad_token', message: 'Server auth config is missing (bad_token).' }
+  const role = str(payload.role).toLowerCase()
+  if (role !== 'authenticated') {
+    return { ok: false, reason: 'not_authenticated', message: 'Please log in again (not_authenticated).' }
+  }
 
-  const { res, data } = await fetchJson(`${supabaseUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      apikey,
-    },
-  })
-  if (res.status !== 200) return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+  const email = str(payload.email).toLowerCase()
+  if (!email) {
+    return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+  }
 
-  const email = str((data as Json)?.email).toLowerCase()
-  if (!email || email !== adminEmail) {
+  const adminEmail = (Deno.env.get('ADMIN_EMAIL') || 'sachinmoun22@gmail.com').trim().toLowerCase()
+  if (email !== adminEmail) {
     return { ok: false, reason: 'email_mismatch', message: 'This account is not the admin (email_mismatch).' }
   }
+
   return { ok: true, email }
 }
 
@@ -155,19 +170,14 @@ async function fetchJson(url: string, init: RequestInit): Promise<{ res: Respons
   }
 }
 
-function googleErrorMessage(status: number, data: any, _text: string): string {
-  const msg = str(data?.error?.message || data?.error_description || data?.message || _text).toLowerCase()
-  if (status === 401) return 'Please log in again.'
-  if (status === 403) {
-    if (/rate|limit|quota|too many/i.test(msg)) {
-      return 'Blogger said no (check that the Blogger API is enabled and the Google account owns the blog, or wait if you posted too fast).'
-    }
-    return 'Blogger said no (check that the Blogger API is enabled and the Google account owns the blog, or wait if you posted too fast).'
-  }
-  if (status === 404) return 'Blog ID not found.'
-  if (status === 429) return 'Too many requests, wait a few minutes.'
-  if (status >= 500) return 'Blogger is having a problem right now. Please try again.'
-  return str(data?.error?.message || data?.error_description) || 'Blogger request failed. Please try again.'
+function googleErrorText(data: any, text: string): string {
+  const err = str((data as Json)?.error?.message) || str((data as Json)?.error_description) || str((data as Json)?.message) || str(text)
+  return err.replace(/\s+/g, ' ').trim().slice(0, 300)
+}
+
+function googleErrorMessage(status: number, data: any, text: string): string {
+  const detail = googleErrorText(data, text)
+  return `Blogger request failed (HTTP ${status}${detail ? `: ${detail}` : ''}).`
 }
 
 async function getAccessToken(env: Record<string, string>): Promise<string> {
@@ -183,15 +193,13 @@ async function getAccessToken(env: Record<string, string>): Promise<string> {
     body: body.toString(),
   })
   if (!res.ok) {
-    const err = str(data?.error)
-    const desc = str(data?.error_description).toLowerCase()
-    if (err === 'invalid_grant' || desc.includes('invalid_grant') || desc.includes('expired') || desc.includes('revoked')) {
-      throw new Error('Google login expired. Create a new refresh token and update the GOOGLE_REFRESH_TOKEN secret.')
-    }
-    throw new Error(googleErrorMessage(res.status, data, ''))
+    const err = str((data as Json)?.error)
+    const desc = str((data as Json)?.error_description)
+    const parts = [err ? `error: ${err}` : '', desc ? `error_description: ${desc}` : ''].filter(Boolean).join(', ')
+    throw new Error(`Google token request failed (${parts || `HTTP ${res.status}`}) (google_token_error)`)
   }
-  const token = str(data?.access_token)
-  if (!token) throw new Error('Could not get Google access. Please try again.')
+  const token = str((data as Json)?.access_token)
+  if (!token) throw new Error('Could not get Google access token (google_token_error).')
   return token
 }
 
@@ -322,50 +330,63 @@ Deno.serve(async (req: Request) => {
     SUPABASE_ANON_KEY: str(Deno.env.get('SUPABASE_ANON_KEY')),
   }
 
+  const missingGoogle = (['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN', 'BLOGGER_BLOG_ID'] as const)
+    .filter((name) => !str(env[name]))
+  if (missingGoogle.length) {
+    console.log('[blogger-publish]', { action, reason: 'missing_secrets' })
+    return fail(`Missing secrets: ${missingGoogle.join(', ')} (missing_secrets)`, 'missing_secrets')
+  }
+
   try {
     if (action === 'test') {
-      if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REFRESH_TOKEN || !env.BLOGGER_BLOG_ID) {
-        return fail('Blogger secrets are missing. Add GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, BLOGGER_BLOG_ID in Supabase secrets.')
-      }
       const accessToken = await getAccessToken(env)
       const url = `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(env.BLOGGER_BLOG_ID)}`
-      const { res, data } = await fetchJson(url, {
+      const { res, data, text: raw } = await fetchJson(url, {
         method: 'GET',
         headers: { Authorization: `Bearer ${accessToken}` },
       })
       if (!res.ok) {
-        if (res.status === 404) return fail('Blog ID not found.', 404)
-        return fail(googleErrorMessage(res.status, data, ''), res.status)
+        console.log('[blogger-publish]', { action, reason: 'blogger_error' })
+        return fail(googleErrorMessage(res.status, data, raw) + ' (blogger_error)', 'blogger_error')
       }
+      console.log('[blogger-publish]', { action, reason: 'ok' })
       return ok({
-        name: str(data?.name),
-        url: str(data?.url),
-        posts_total: Number(data?.posts?.totalItems || 0),
+        name: str((data as Json)?.name),
+        url: str((data as Json)?.url),
+        posts_total: Number(((data as Json)?.posts as Json)?.totalItems || 0),
       })
     }
 
     if (action !== 'publish') {
-      return fail('Unknown action.')
+      console.log('[blogger-publish]', { action, reason: 'unknown_action' })
+      return fail('Unknown action (unknown_action).', 'unknown_action')
     }
 
-    if (!postId) return fail('Post is missing.')
-    if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) return fail('Supabase secrets are missing on the function.')
-    if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET || !env.GOOGLE_REFRESH_TOKEN || !env.BLOGGER_BLOG_ID) {
-      return fail('Blogger secrets are missing. Add GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REFRESH_TOKEN, BLOGGER_BLOG_ID in Supabase secrets.')
+    if (!postId) {
+      console.log('[blogger-publish]', { action, reason: 'missing_post_id' })
+      return fail('Post is missing (missing_post_id).', 'missing_post_id')
+    }
+    if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) {
+      console.log('[blogger-publish]', { action, reason: 'missing_secrets' })
+      return fail('Missing secrets: SUPABASE_URL, SUPABASE_ANON_KEY (missing_secrets)', 'missing_secrets')
     }
 
     const post = await supabaseGetPost(env, authHeader, postId)
     if (!isLivePost(post)) {
-      return fail('This post is not live yet. Publish it (or wait for schedule time) before posting to Blogger.')
+      console.log('[blogger-publish]', { action, reason: 'not_live' })
+      return fail('This post is not live yet. Publish it (or wait for schedule time) before posting to Blogger (not_live).', 'not_live')
     }
     if (post.noindex === true) {
-      return fail('This post is hidden from Google (noindex). Turn that off before posting to Blogger.')
+      console.log('[blogger-publish]', { action, reason: 'noindex' })
+      return fail('This post is hidden from Google (noindex). Turn that off before posting to Blogger (noindex).', 'noindex')
     }
     if (!str(post.content_html)) {
-      return fail('Open the post in the editor and press Save once.')
+      console.log('[blogger-publish]', { action, reason: 'missing_content' })
+      return fail('Open the post in the editor and press Save once (missing_content).', 'missing_content')
     }
     if (!str(post.title)) {
-      return fail('Post title is empty.')
+      console.log('[blogger-publish]', { action, reason: 'missing_title' })
+      return fail('Post title is empty (missing_title).', 'missing_title')
     }
 
     const accessToken = await getAccessToken(env)
@@ -382,7 +403,7 @@ Deno.serve(async (req: Request) => {
 
     if (!bloggerPostId) {
       const url = `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(env.BLOGGER_BLOG_ID)}/posts?isDraft=${wantsDraft ? 'true' : 'false'}`
-      const { res, data } = await fetchJson(url, {
+      const { res, data, text: raw } = await fetchJson(url, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -396,12 +417,13 @@ Deno.serve(async (req: Request) => {
         }),
       })
       if (!res.ok) {
-        const message = googleErrorMessage(res.status, data, '')
+        const message = googleErrorMessage(res.status, data, raw)
         await saveError(message)
+        console.log('[blogger-publish]', { action, reason: 'blogger_error' })
         return fail(message + ' (blogger_error)', 'blogger_error')
       }
-      const newId = str(data?.id)
-      const newUrl = str(data?.url)
+      const newId = str((data as Json)?.id)
+      const newUrl = str((data as Json)?.url)
       await supabasePatchPost(env, authHeader, postId, {
         blogger_post_id: newId || null,
         blogger_url: newUrl || null,
@@ -409,11 +431,12 @@ Deno.serve(async (req: Request) => {
         blogger_synced_at: new Date().toISOString(),
         blogger_error: null,
       })
+      console.log('[blogger-publish]', { action, reason: 'ok' })
       return ok({ blogger_post_id: newId, blogger_url: newUrl, blogger_is_live: !wantsDraft })
     }
 
     const patchUrl = `https://www.googleapis.com/blogger/v3/blogs/${encodeURIComponent(env.BLOGGER_BLOG_ID)}/posts/${encodeURIComponent(bloggerPostId)}`
-    const { res, data } = await fetchJson(patchUrl, {
+    const { res, data, text: raw } = await fetchJson(patchUrl, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -434,12 +457,14 @@ Deno.serve(async (req: Request) => {
         blogger_is_live: false,
         blogger_error: 'The Blogger post was deleted, press Post to Blogger again.',
       })
-      return fail('The Blogger post was deleted, press Post to Blogger again.', 404)
+      console.log('[blogger-publish]', { action, reason: 'blogger_post_missing' })
+      return fail('The Blogger post was deleted, press Post to Blogger again (blogger_post_missing).', 'blogger_post_missing')
     }
     if (!res.ok) {
-      const message = googleErrorMessage(res.status, data, '')
+      const message = googleErrorMessage(res.status, data, raw)
       await saveError(message)
-      return fail(message, res.status >= 400 && res.status < 600 ? res.status : 400)
+      console.log('[blogger-publish]', { action, reason: 'blogger_error' })
+      return fail(message + ' (blogger_error)', 'blogger_error')
     }
 
     let isLive = post.blogger_is_live === true
@@ -451,14 +476,15 @@ Deno.serve(async (req: Request) => {
         headers: { Authorization: `Bearer ${accessToken}` },
       })
       if (!pub.res.ok) {
-        const message = googleErrorMessage(pub.res.status, pub.data, '')
+        const message = googleErrorMessage(pub.res.status, pub.data, pub.text)
         await saveError(message)
+        console.log('[blogger-publish]', { action, reason: 'blogger_error' })
         return fail(message + ' (blogger_error)', 'blogger_error')
       }
       isLive = true
     }
 
-    const finalUrl = str(data?.url) || str(post.blogger_url)
+    const finalUrl = str((data as Json)?.url) || str(post.blogger_url)
     await supabasePatchPost(env, authHeader, postId, {
       blogger_post_id: bloggerPostId,
       blogger_url: finalUrl || null,
@@ -466,6 +492,7 @@ Deno.serve(async (req: Request) => {
       blogger_synced_at: new Date().toISOString(),
       blogger_error: null,
     })
+    console.log('[blogger-publish]', { action, reason: 'ok' })
     return ok({ blogger_post_id: bloggerPostId, blogger_url: finalUrl, blogger_is_live: isLive || !wantsDraft })
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.'
@@ -474,7 +501,9 @@ Deno.serve(async (req: Request) => {
         await supabasePatchPost(env, authHeader, postId, { blogger_error: String(message).slice(0, 500) })
       } catch { /* ignore secondary failure */ }
     }
-    console.log('[blogger-publish]', { action, reason: 'error' })
-    return fail(String(message) + ' (error)', 'error')
+    const reason = /\(google_token_error\)/.test(message) ? 'google_token_error' : 'error'
+    console.log('[blogger-publish]', { action, reason })
+    const msg = /\([a-z_]+\)\s*$/.test(message) ? message : message + ' (error)'
+    return fail(msg, reason)
   }
 })

@@ -5,7 +5,6 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 }
-
 const DEFAULT_MODELS: Record<string, string> = {
   openai: 'gpt-4o-mini',
   groq: 'llama-3.3-70b-versatile',
@@ -71,30 +70,45 @@ async function fetchJson(url: string, init: RequestInit): Promise<{ res: Respons
   }
 }
 
+function decodeJwtPayload(token: string): Json | null {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const json = atob(padded)
+    const data = JSON.parse(json)
+    return data && typeof data === 'object' ? data as Json : null
+  } catch {
+    return null
+  }
+}
+
 async function verifyAdmin(req: Request): Promise<{ ok: true; email: string } | { ok: false; message: string; reason: string }> {
   const token = getBearerToken(req)
   if (!token) return { ok: false, reason: 'no_token', message: 'Please log in again (no_token).' }
 
-  const adminEmail = str(Deno.env.get('ADMIN_EMAIL')).toLowerCase()
-  if (!adminEmail) return { ok: false, reason: 'no_admin_email_secret', message: 'Admin email is not set on the server (no_admin_email_secret).' }
+  const payload = decodeJwtPayload(token)
+  const exp = typeof payload?.exp === 'number' ? payload.exp : NaN
+  if (!payload || !Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+  }
 
-  const supabaseUrl = str(Deno.env.get('SUPABASE_URL')).replace(/\/+$/, '')
-  const apikey = str(req.headers.get('apikey')) || str(Deno.env.get('SUPABASE_ANON_KEY'))
-  if (!supabaseUrl || !apikey) return { ok: false, reason: 'bad_token', message: 'Server auth config is missing (bad_token).' }
+  const role = str(payload.role).toLowerCase()
+  if (role !== 'authenticated') {
+    return { ok: false, reason: 'not_authenticated', message: 'Please log in again (not_authenticated).' }
+  }
 
-  const { res, data } = await fetchJson(`${supabaseUrl}/auth/v1/user`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      apikey,
-    },
-  })
-  if (res.status !== 200) return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+  const email = str(payload.email).toLowerCase()
+  if (!email) {
+    return { ok: false, reason: 'bad_token', message: 'Please log in again (bad_token).' }
+  }
 
-  const email = str((data as Json)?.email).toLowerCase()
-  if (!email || email !== adminEmail) {
+  const adminEmail = (Deno.env.get('ADMIN_EMAIL') || 'sachinmoun22@gmail.com').trim().toLowerCase()
+  if (email !== adminEmail) {
     return { ok: false, reason: 'email_mismatch', message: 'This account is not the admin (email_mismatch).' }
   }
+
   return { ok: true, email }
 }
 
