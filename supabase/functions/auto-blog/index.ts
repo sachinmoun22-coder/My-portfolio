@@ -1,58 +1,21 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { callAI, parseJson, type Json } from '../_shared/ai.ts'
+type Json = Record<string, unknown>
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-auto-blog-secret',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-cron-secret, x-auto-blog-secret',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 }
 
-const DEFAULT_AUTO_CATEGORY = 'Auto Blog'
-const AI_NOTE = '\n\n---\n\n*AI-assisted: This post was written and published automatically by an AI workflow. It shares general information only.*'
-const IST_OFFSET_MINUTES = 330
-const DEFAULT_TARGET_READER = 'Beginners learning AI-powered digital marketing'
-
-const STOP_WORDS = new Set([
-  'a', 'an', 'the', 'of', 'to', 'in', 'on', 'for', 'and', 'is', 'are',
-  'with', 'at', 'by', 'from',
-])
-
-const SYSTEM = [
-  'You are an SEO blog writer for "AI Marketing Notes by Sachin Moun", a beginner-friendly blog about AI-powered digital marketing.',
-  'Follow EVERY rule below, without exception:',
-  '- Write in simple, clear English for beginners.',
-  '- Use only general, widely known advice. Never invent statistics, numbers, prices, quotes, studies, dates, rewards or personal experiences.',
-  '- Do not mention or make any claims about Sachin Moun or any real person.',
-  '- Do not include external links, website URLs, internal links or markdown links. Never invent a link.',
-  '- Do not promise guaranteed results and do not give legal, medical or financial advice.',
-  '- Do not write an H1. Start with a short introduction, then use ## and ### headings.',
-  '- Return ONLY valid JSON with the exact shape requested. No markdown fences, no extra commentary.',
-].join('\n')
-
-type Settings = {
-  id: number
-  enabled: boolean
-  interval_hours: number
-  schedule_mode?: string | null
-  daily_time?: string | null
-  daily_start_date?: string | null
-  target_reader?: string | null
-  default_category?: string | null
-  running: boolean
-  running_at: string | null
-  last_run_at: string | null
-}
-
-type Topic = {
-  id: string
-  topic: string
-  status: string
-  target_reader?: string | null
-  category?: string | null
-  scheduled_at?: string | null
-  image_url?: string | null
-  image_alt?: string | null
-  created_at?: string
+const IST_TZ = 'Asia/Kolkata'
+const MAX_RETRIES = 3
+const DEFAULT_CATEGORIES = ['AI updates', 'Digital marketing', 'Vibe coding']
+const SITE_FALLBACK = 'https://sachin-moun.vercel.app'
+const DEFAULT_MODELS: Record<string, string> = {
+  openai: 'gpt-4o-mini',
+  groq: 'llama-3.3-70b-versatile',
+  openrouter: 'openai/gpt-4o-mini',
+  gemini: 'gemini-2.0-flash',
+  anthropic: 'claude-3-5-sonnet-latest',
 }
 
 function json(body: Json, status = 200): Response {
@@ -62,445 +25,1321 @@ function json(body: Json, status = 200): Response {
   })
 }
 
-function fail(message: string, status = 400): Response {
-  return json({ ok: false, error: message }, status)
+function ok(extra: Json = {}): Response {
+  return json({ ok: true, ...extra }, 200)
 }
 
-function str(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : ''
+function bad(message: string, extra: Json = {}): Response {
+  return json({ ok: false, error: message, ...extra }, 200)
 }
 
-function clamp(value: unknown, max: number): string {
-  return str(value).replace(/\s+/g, ' ').slice(0, max).trim()
+function str(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : ''
 }
 
-function countWords(value: unknown): number {
-  const matches = str(value).match(/\S+/g)
-  return matches ? matches.length : 0
+function asInt(v: unknown, fallback: number): number {
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.floor(n) : fallback
 }
 
-function slugify(value: unknown): string {
-  return str(value)
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 80)
+function nowIso(): string {
+  return new Date().toISOString()
 }
 
-function seoSlug(value: unknown): string {
-  const words = slugify(value).split('-').filter(Boolean)
-  const kept = words.filter(word => !STOP_WORDS.has(word))
-  const chosen = (kept.length >= 3 ? kept : words).slice(0, 6)
-  return chosen.join('-')
-}
-
-function toArray(value: unknown): string[] {
-  if (Array.isArray(value)) return value.map(item => str(item)).filter(Boolean)
-  if (typeof value === 'string') return value.split(',').map(item => item.trim()).filter(Boolean)
-  return []
-}
-
-function cleanTags(value: unknown): string[] {
-  const seen = new Set<string>()
-  const tags: string[] = []
-  for (const raw of toArray(value)) {
-    const words = raw
-      .toLowerCase()
-      .replace(/^#/, '')
-      .replace(/[^a-z0-9\s-]/g, ' ')
-      .split(/[\s-]+/)
-      .filter(Boolean)
-    if (!words.length || words.length > 3) continue
-    const tag = words.join(' ')
-    if (seen.has(tag)) continue
-    seen.add(tag)
-    tags.push(tag)
-    if (tags.length >= 6) break
-  }
-  return tags
-}
-
-function cleanFaq(value: unknown, max = 4): Array<{ q: string; a: string }> {
-  if (!Array.isArray(value)) return []
-  return value
-    .map(item => ({
-      q: clamp((item as Json)?.q, 220),
-      a: clamp((item as Json)?.a, 900),
-    }))
-    .filter(item => item.q && item.a)
-    .slice(0, max)
-}
-
-function cleanAlt(value: unknown): string {
-  const words = clamp(value, 160).split(/\s+/).filter(Boolean).slice(0, 15)
-  return words.join(' ')
-}
-
-function altFromTopic(topic: string): string {
-  const words = clamp(topic, 120).split(/\s+/).filter(Boolean).slice(0, 12)
-  const text = words.join(' ')
-  return text || 'Blog post cover image'
-}
-
-function isHttpUrl(value: unknown): boolean {
-  const text = str(value)
-  return /^https?:\/\//i.test(text)
-}
-
-function cleanImageUrl(value: unknown): string | null {
-  const text = str(value)
-  if (!text) return null
-  return isHttpUrl(text) ? text : null
-}
-
-function istParts(date = new Date()): { year: number; month: number; day: number; hour: number; minute: number } {
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
-  })
-  const parts = Object.fromEntries(fmt.formatToParts(date).filter(p => p.type !== 'literal').map(p => [p.type, p.value]))
-  return { year: Number(parts.year), month: Number(parts.month), day: Number(parts.day), hour: Number(parts.hour), minute: Number(parts.minute) }
-}
-
-function istDateKey(date = new Date()): string {
-  const p = istParts(date)
-  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`
-}
-
-function istNowMinutes(date = new Date()): number {
-  const p = istParts(date)
-  return p.hour * 60 + p.minute
-}
-
-function parseHHMM(value: unknown): number | null {
-  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(str(value))
-  if (!m) return null
-  return Number(m[1]) * 60 + Number(m[2])
-}
-
-function isDailyDue(settings: Settings, now = new Date()): boolean {
-  const target = parseHHMM(settings.daily_time)
-  if (target === null) return false
-  const start = str(settings.daily_start_date)
-  const today = istDateKey(now)
-  if (start && today < start) return false
-  if (istNowMinutes(now) < target) return false
-  if (settings.last_run_at) {
-    const last = new Date(settings.last_run_at)
-    if (!Number.isNaN(last.getTime()) && istDateKey(last) === today) return false
-  }
-  return true
-}
-
-function isIntervalDue(settings: Settings, now = new Date()): boolean {
-  if (!settings.last_run_at) return true
-  const last = new Date(settings.last_run_at).getTime()
-  if (Number.isNaN(last)) return true
-  const intervalMs = Math.max(Number(settings.interval_hours) || 24, 1) * 3600000
-  return now.getTime() - last >= intervalMs
-}
-
-function stripH1(text: string): string {
-  return text
-    .split(/\r?\n/)
-    .filter(line => !/^\s*#\s+/.test(line))
-    .join('\n')
-    .trim()
-}
-
-function hasLink(text: string): boolean {
-  return /\]\([^)]*\)/.test(text) || /https?:\/\//i.test(text) || /www\./i.test(text) || /<a\s/i.test(text)
-}
-
-function fitMetaDescription(value: unknown, fallback: string): string {
-  let text = clamp(value || fallback, 160)
-  if (!text) return ''
-  if (text.length < 140) {
-    const extra = ' Learn simple, beginner-friendly tips in this guide.'
-    if (!text.includes('beginner-friendly tips in this guide')) {
-      const joined = `${text.replace(/\s+$/, '')}${extra}`
-      text = joined.length <= 160 ? joined : joined.slice(0, 160).trim()
-    }
-  }
-  if (text.length < 100 && fallback) {
-    text = clamp(`${fallback} Learn simple, beginner-friendly tips in this guide.`, 160)
-  }
-  return text
-}
-
-type DraftOptions = {
-  targetReader: string
-  category: string | null
-  categoryOptions: string[]
-}
-
-function autoPrompt(topic: string, strict: boolean, options: DraftOptions): string {
-  const categoryLine = options.category
-    ? `- Category: use exactly this category: ${options.category}`
-    : options.categoryOptions.length
-      ? `- Category: pick exactly ONE category from this list only (do not invent a new one): ${options.categoryOptions.join(', ')}`
-      : `- Category: ${DEFAULT_AUTO_CATEGORY}`
-
-  const lines = [
-    `Write a complete, publish-ready blog post in Markdown about: ${topic}`,
-    '',
-    'Requirements:',
-    '- Body length: 600-750 words.',
-    `- Target reader: ${options.targetReader}`,
-    categoryLine,
-    '- Title: clear, beginner-friendly, 40-65 characters, based on the topic.',
-    '- Slug: 3-6 lowercase words, hyphens only, no small words like a/an/the/of/to/in/on/for/and.',
-    '- Excerpt: maximum 200 characters.',
-    '- Meta title: maximum 60 characters.',
-    '- Meta description: 140-160 characters.',
-    '- Cover alt: 5-15 words describing the cover image.',
-    '- FAQ: 3 to 4 real reader questions, each answer 2-4 lines.',
-    '- Tags: 3 to 6 lowercase tags, 1-3 words each.',
-    '- Use the topic keywords naturally in the title, intro, at least one H2 and the meta description.',
-    '- Do not include any links, URLs or markdown link syntax.',
-    '- Do not mention Sachin Moun or invent personal stories.',
-    '',
-    'Return JSON with exactly this shape:',
-    '{"title":"...","slug":"...","excerpt":"...","meta_title":"...","meta_description":"...","content":"full markdown article","faq":[{"q":"...","a":"..."}],"tags":["..."],"cover_alt":"...","category":"..."}',
-  ]
-  if (strict) {
-    lines.push('', 'The previous answer broke a rule. Follow every rule exactly this time.')
-  }
-  return lines.join('\n')
-}
-
-type Draft = {
-  title: string
-  slug: string
-  excerpt: string
-  metaTitle: string
-  metaDescription: string
-  content: string
-  faq: Array<{ q: string; a: string }>
-  tags: string[]
-  coverAlt: string
-  category: string
-  words: number
-}
-
-function normalizeCategory(value: unknown, allowed: string[]): string {
-  const wanted = str(value).toLowerCase()
-  if (!wanted) return ''
-  const match = allowed.find(item => item.toLowerCase() === wanted)
-  return match || ''
-}
-
-function normalizeDraft(data: Json, options: DraftOptions): Draft {
-  const title = clamp(data.title, 90)
-  if (!title || title.length < 20) {
-    throw new Error('AI did not return a valid title')
-  }
-  if (/sachin\s+moun/i.test(title)) {
-    throw new Error('AI title mentioned the author')
-  }
-
-  let content = stripH1(str(data.content))
-  if (!content) throw new Error('AI did not return any content')
-  if (hasLink(content)) throw new Error('AI content contained a link')
-  if (/sachin\s+moun/i.test(content)) throw new Error('AI content made claims about the author')
-
-  const words = countWords(content)
-  if (words < 600 || words > 780) {
-    throw new Error(`AI body was ${words} words; expected 600-780`)
-  }
-
-  const faq = cleanFaq((data.faq ?? data.faqs), 4)
-  if (faq.length < 3) throw new Error('AI did not return 3 valid FAQs')
-
-  const tags = cleanTags(data.tags)
-  if (tags.length < 3) throw new Error('AI did not return 3 valid tags')
-
-  const slug = seoSlug(data.slug || title)
-  if (!slug) throw new Error('AI did not return a valid slug')
-
-  const fallbackExcerpt = clamp(content.replace(/[#*_>`]/g, ' '), 200)
-  const excerpt = clamp(data.excerpt, 200) || fallbackExcerpt
-  if (!excerpt) throw new Error('AI did not return an excerpt')
-
-  const metaTitle = clamp(data.meta_title || title, 60)
-  if (!metaTitle) throw new Error('AI did not return a meta title')
-
-  const metaDescription = fitMetaDescription(data.meta_description, excerpt)
-  if (!metaDescription || metaDescription.length < 100) {
-    throw new Error('AI did not return a valid meta description')
-  }
-
-  const coverAlt = cleanAlt(data.cover_alt)
-  if (!coverAlt) throw new Error('AI did not return cover alt text')
-
-  const aiCategory = normalizeCategory(data.category, options.categoryOptions)
-  const category = options.category
-    || aiCategory
-    || normalizeCategory(options.categoryOptions[0] || DEFAULT_AUTO_CATEGORY, options.categoryOptions)
-    || DEFAULT_AUTO_CATEGORY
-
-  const finalContent = /AI-assisted/i.test(content) ? content : `${content}${AI_NOTE}`
-
-  return {
-    title,
-    slug,
-    excerpt,
-    metaTitle,
-    metaDescription,
-    content: finalContent,
-    faq,
-    tags,
-    coverAlt,
-    category,
-    words,
-  }
-}
-
-async function generateDraft(topic: string, options: DraftOptions): Promise<Draft> {
-  let lastError: Error | null = null
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const raw = await callAI(SYSTEM, autoPrompt(topic, attempt > 0, options), true)
-      const data = parseJson(raw)
-      return normalizeDraft(data, options)
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error('AI generation failed')
-    }
-  }
-  throw lastError || new Error('AI generation failed')
+function sleep(ms: number) {
+  return new Promise((r) => setTimeout(r, ms))
 }
 
 function safeEqual(a: string, b: string): boolean {
   if (!a || !b || a.length !== b.length) return false
-  let result = 0
-  for (let i = 0; i < a.length; i += 1) {
-    result |= a.charCodeAt(i) ^ b.charCodeAt(i)
-  }
-  return result === 0
+  let out = 0
+  for (let i = 0; i < a.length; i++) out |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return out === 0
 }
 
-async function authenticate(req: Request, supabase: ReturnType<typeof createClient>): Promise<{ ok: boolean; isAdmin: boolean; status?: number; error?: string }> {
-  const secret = Deno.env.get('AUTO_BLOG_SECRET') || ''
-  const provided = req.headers.get('x-auto-blog-secret') || ''
-  if (secret && safeEqual(provided, secret)) {
-    return { ok: true, isAdmin: false }
+function decodeJwtPayload(token: string): Json | null {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3) return null
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+    const data = JSON.parse(atob(padded))
+    return data && typeof data === 'object' ? data as Json : null
+  } catch {
+    return null
   }
-
-  const header = req.headers.get('Authorization') || req.headers.get('authorization') || ''
-  const token = header.replace(/^Bearer\s+/i, '').trim()
-  if (!token) return { ok: false, isAdmin: false, status: 401, error: 'Missing authorization' }
-
-  const { data, error } = await supabase.auth.getUser(token)
-  const email = data?.user?.email?.toLowerCase() || ''
-  if (error || !email) return { ok: false, isAdmin: false, status: 401, error: 'Invalid session' }
-
-  const adminEmail = (Deno.env.get('ADMIN_EMAIL') || '').toLowerCase()
-  if (!adminEmail) {
-    return { ok: false, isAdmin: false, status: 500, error: 'ADMIN_EMAIL is not configured in Edge Function secrets' }
-  }
-  if (email !== adminEmail) {
-    return { ok: false, isAdmin: false, status: 403, error: 'Only the site admin can run Auto Blog' }
-  }
-
-  return { ok: true, isAdmin: true }
 }
 
-async function ensureSettings(supabase: ReturnType<typeof createClient>): Promise<Settings> {
-  const { data, error } = await supabase
-    .from('blog_automation_settings')
-    .select('*')
-    .eq('id', 1)
-    .maybeSingle()
+function getBearer(req: Request): string {
+  const h = req.headers.get('Authorization') || req.headers.get('authorization') || ''
+  const m = h.match(/^Bearer\s+(.+)$/i)
+  return m ? m[1].trim() : ''
+}
 
-  if (error) {
-    throw new Error(`Could not read automation settings: ${error.message}. Run supabase-auto-blog-setup.sql first.`)
+async function authenticate(req: Request): Promise<{ ok: true; via: 'cron' | 'admin'; email?: string } | { ok: false; message: string }> {
+  const cronSecret = Deno.env.get('CRON_SECRET') || Deno.env.get('AUTO_BLOG_SECRET') || ''
+  const provided = str(req.headers.get('x-cron-secret')) || str(req.headers.get('x-auto-blog-secret'))
+  if (cronSecret && provided && safeEqual(provided, cronSecret)) {
+    return { ok: true, via: 'cron' }
   }
-  if (data) return data as Settings
 
-  const { data: created, error: insertError } = await supabase
-    .from('blog_automation_settings')
-    .insert({ id: 1, enabled: false, interval_hours: 24 })
-    .select()
-    .single()
-
-  if (insertError || !created) {
-    throw new Error(`Could not create automation settings: ${insertError?.message || 'unknown error'}`)
+  const token = getBearer(req)
+  if (!token) return { ok: false, message: 'Missing authorization. Provide admin login or x-cron-secret.' }
+  const payload = decodeJwtPayload(token)
+  const exp = typeof payload?.exp === 'number' ? payload.exp : NaN
+  if (!payload || !Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return { ok: false, message: 'Session expired or invalid token. Please log in again.' }
   }
-  return created as Settings
+  const role = str(payload.role).toLowerCase()
+  if (role !== 'authenticated') return { ok: false, message: 'Not authenticated.' }
+  const email = str(payload.email).toLowerCase()
+  if (!email) return { ok: false, message: 'Invalid token (missing email).' }
+  const adminEmail = (Deno.env.get('ADMIN_EMAIL') || 'sachinmoun22@gmail.com').trim().toLowerCase()
+  if (email !== adminEmail) return { ok: false, message: 'This account is not allowed to run the auto-blog agent.' }
+  return { ok: true, via: 'admin', email }
 }
 
-async function acquireLock(supabase: ReturnType<typeof createClient>): Promise<boolean> {
-  const now = new Date().toISOString()
-  const stale = new Date(Date.now() - 15 * 60 * 1000).toISOString()
-  const { data, error } = await supabase
-    .from('blog_automation_settings')
-    .update({ running: true, running_at: now })
-    .eq('id', 1)
-    .or(`running.eq.false,running_at.is.null,running_at.lt.${stale}`)
-    .select('id')
-    .maybeSingle()
-
-  if (error) throw new Error(`Could not start Auto Blog: ${error.message}`)
-  return !!data
+// ---------- Supabase REST (service role) ----------
+function sbEnv() {
+  const url = str(Deno.env.get('SUPABASE_URL')).replace(/\/+$/, '')
+  const key = str(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'))
+  if (!url || !key) throw new Error('SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is missing.')
+  return { url, key }
 }
 
-async function releaseLock(supabase: ReturnType<typeof createClient>): Promise<void> {
-  await supabase
-    .from('blog_automation_settings')
-    .update({ running: false, updated_at: new Date().toISOString() })
-    .eq('id', 1)
-}
-
-async function uniqueSlug(supabase: ReturnType<typeof createClient>, base: string): Promise<string> {
-  let slug = base
-  for (let i = 0; i < 20; i += 1) {
-    const { data, error } = await supabase.from('blog_posts').select('id').eq('slug', slug).limit(1)
-    if (error) throw new Error(`Could not check slug: ${error.message}`)
-    if (!data || data.length === 0) return slug
-    slug = `${base}-${i + 2}`
+async function sbFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const { url, key } = sbEnv()
+  const headers: Record<string, string> = {
+    apikey: key,
+    Authorization: `Bearer ${key}`,
+    ...(init.headers as Record<string, string> || {}),
   }
-  return `${base}-${Date.now().toString(36)}`
+  return await fetch(`${url}${path}`, { ...init, headers })
 }
 
-async function writeRun(
-  supabase: ReturnType<typeof createClient>,
-  row: {
-    topic_id: string
-    topic: string
-    status: 'success' | 'error'
-    message: string
-    post_id?: string | null
-    post_title?: string | null
-    post_slug?: string | null
-  },
-): Promise<void> {
-  const { error } = await supabase.from('blog_runs').insert({
-    ...row,
-    created_at: new Date().toISOString(),
+async function sbJson(path: string, init: RequestInit = {}): Promise<any> {
+  const res = await sbFetch(path, init)
+  const text = await res.text()
+  let data: any = null
+  try { data = text ? JSON.parse(text) : null } catch { data = text }
+  if (!res.ok) {
+    const msg = (data && (data.message || data.error || data.msg)) || text || `HTTP ${res.status}`
+    throw new Error(String(msg).slice(0, 500))
+  }
+  return data
+}
+
+async function sbGetRows(table: string, query: string): Promise<any[]> {
+  const data = await sbJson(`/rest/v1/${table}?${query}`, { method: 'GET', headers: { Accept: 'application/json' } })
+  return Array.isArray(data) ? data : (data ? [data] : [])
+}
+
+async function sbGetSingle(table: string, query: string): Promise<any | null> {
+  const rows = await sbGetRows(table, query)
+  return rows.length ? rows[0] : null
+}
+
+async function sbInsert(table: string, row: Json): Promise<any> {
+  const data = await sbJson(`/rest/v1/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    body: JSON.stringify(row),
   })
-  if (error) console.error('Could not write auto-blog run log:', error.message)
+  return Array.isArray(data) ? data[0] : data
 }
 
-Deno.serve(async req => {
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders })
+async function sbPatch(table: string, query: string, patch: Json): Promise<any[]> {
+  const data = await sbJson(`/rest/v1/${table}?${query}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+    body: JSON.stringify(patch),
+  })
+  return Array.isArray(data) ? data : (data ? [data] : [])
+}
+
+async function sbUpload(bucket: string, path: string, bytes: Uint8Array, contentType: string): Promise<void> {
+  const res = await sbFetch(`/storage/v1/object/${encodeURIComponent(bucket)}/${path.split('/').map(encodeURIComponent).join('/')}`, {
+    method: 'POST',
+    headers: { 'Content-Type': contentType, 'x-upsert': 'true' },
+    body: bytes,
+  })
+  if (!res.ok) {
+    const text = await res.text()
+    throw new Error(`Storage upload failed (${res.status}): ${text.slice(0, 300)}`)
   }
-  if (req.method !== 'POST') {
-    return fail('Method not allowed', 405)
+}
+
+function sbPublicUrl(bucket: string, path: string): string {
+  const { url } = sbEnv()
+  return `${url}/storage/v1/object/public/${bucket}/${path.split('/').map(encodeURIComponent).join('/')}`
+}
+
+// ---------- AI (same provider adapter style as ai-generate) ----------
+async function readJson(res: Response): Promise<Json | null> {
+  try { return await res.json() as Json } catch { return null }
+}
+
+function parseJsonText(text: string): Json {
+  let value = str(text).replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
+  try { return JSON.parse(value) as Json } catch { /* fallthrough */ }
+  const start = value.indexOf('{')
+  const end = value.lastIndexOf('}')
+  if (start !== -1 && end > start) {
+    try { return JSON.parse(value.slice(start, end + 1)) as Json } catch { /* fallthrough */ }
+  }
+  throw new Error('AI returned an invalid JSON response.')
+}
+
+async function callOpenAICompatible(baseUrl: string, system: string, user: string, jsonMode: boolean, extraHeaders: Record<string, string> = {}): Promise<string> {
+  const apiKey = Deno.env.get('AI_API_KEY') || ''
+  const provider = (Deno.env.get('AI_PROVIDER') || 'openai').toLowerCase()
+  const model = Deno.env.get('AI_MODEL') || (DEFAULT_MODELS[provider] || DEFAULT_MODELS.openai)
+  const res = await fetch(baseUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, ...extraHeaders },
+    body: JSON.stringify({
+      model,
+      temperature: 0.6,
+      max_tokens: 4096,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+    }),
+  })
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data?.error as Json)?.message) || str(data?.message) || `AI provider error (${res.status})`
+    const err = new Error(msg)
+    ;(err as any).status = res.status
+    throw err
+  }
+  const choices = data?.choices as Array<Json> | undefined
+  return str(choices?.[0]?.message ? (choices[0].message as Json).content : '')
+}
+
+async function callGemini(system: string, user: string, jsonMode: boolean): Promise<string> {
+  const apiKey = Deno.env.get('AI_API_KEY') || ''
+  const model = Deno.env.get('AI_MODEL') || DEFAULT_MODELS.gemini
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: [{ role: 'user', parts: [{ text: user }] }],
+      generationConfig: { temperature: 0.6, maxOutputTokens: 4096, ...(jsonMode ? { responseMimeType: 'application/json' } : {}) },
+    }),
+  })
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data?.error as Json)?.message) || `AI provider error (${res.status})`
+    const err = new Error(msg); (err as any).status = res.status; throw err
+  }
+  const candidates = data?.candidates as Array<Json> | undefined
+  const parts = (candidates?.[0]?.content as Json)?.parts as Array<Json> | undefined
+  return (parts || []).map((p) => str(p.text)).join('')
+}
+
+async function callAnthropic(system: string, user: string): Promise<string> {
+  const apiKey = Deno.env.get('AI_API_KEY') || ''
+  const model = Deno.env.get('AI_MODEL') || DEFAULT_MODELS.anthropic
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model, max_tokens: 4096, temperature: 0.6, system, messages: [{ role: 'user', content: user }] }),
+  })
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data?.error as Json)?.message) || `AI provider error (${res.status})`
+    const err = new Error(msg); (err as any).status = res.status; throw err
+  }
+  const content = data?.content as Array<Json> | undefined
+  return (content || []).map((b) => str(b.text)).join('')
+}
+
+async function callAI(system: string, user: string, jsonMode = true): Promise<string> {
+  const provider = (Deno.env.get('AI_PROVIDER') || 'openai').toLowerCase()
+  if (!Deno.env.get('AI_API_KEY')) {
+    throw new Error('AI is not configured. Add AI_API_KEY in Supabase Edge Function secrets.')
+  }
+  switch (provider) {
+    case 'groq':
+      return callOpenAICompatible('https://api.groq.com/openai/v1/chat/completions', system, user, jsonMode)
+    case 'openrouter':
+      return callOpenAICompatible('https://openrouter.ai/api/v1/chat/completions', system, user, jsonMode, {
+        'HTTP-Referer': Deno.env.get('SITE_URL') || SITE_FALLBACK,
+        'X-Title': 'Sachin Moun Portfolio Admin',
+      })
+    case 'gemini':
+    case 'google':
+      return callGemini(system, user, jsonMode)
+    case 'anthropic':
+    case 'claude':
+      return callAnthropic(system, user)
+    case 'openai':
+    default:
+      return callOpenAICompatible('https://api.openai.com/v1/chat/completions', system, user, jsonMode)
+  }
+}
+
+function isRateLimit(err: unknown): boolean {
+  const anyErr = err as any
+  const status = Number(anyErr?.status || 0)
+  const msg = str(anyErr?.message || err).toLowerCase()
+  return status === 429 || msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
+}
+
+// ---------- helpers ----------
+function istParts(date = new Date()): { year: string; month: string; day: string; hour: string; minute: string } {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: IST_TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  })
+  const parts = Object.fromEntries(fmt.formatToParts(date).filter((p) => p.type !== 'literal').map((p) => [p.type, p.value]))
+  return { year: parts.year, month: parts.month, day: parts.day, hour: parts.hour, minute: parts.minute }
+}
+function istDateKey(d = new Date()): string { const p = istParts(d); return `${p.year}-${p.month}-${p.day}` }
+function istHour(d = new Date()): number { return Number(istParts(d).hour) }
+function monthKey(d = new Date()): string { const p = istParts(d); return `${p.year}-${p.month}` }
+
+function slugify(value: unknown): string {
+  return str(value).toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 80)
+}
+function seoSlug(value: unknown): string {
+  const stop = new Set(['a','an','the','of','to','in','on','for','and','is','are','with','at','by','from','how','what','why'])
+  const words = slugify(value).split('-').filter(Boolean)
+  const kept = words.filter((w) => !stop.has(w))
+  const chosen = (kept.length >= 3 ? kept : words).slice(0, 6)
+  return chosen.join('-')
+}
+function countWords(text: string): number { const m = str(text).match(/\S+/g); return m ? m.length : 0 }
+function clamp(value: unknown, max: number): string { return str(value).replace(/\s+/g, ' ').slice(0, max).trim() }
+
+function escapeHtml(v: unknown): string {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+}
+function safeHref(url: string): string {
+  const u = str(url)
+  if (/^https?:\/\//i.test(u)) return escapeHtml(u)
+  if (u.startsWith('/') && !u.startsWith('//')) return escapeHtml(u)
+  return '#'
+}
+
+function mdToHtml(md: string): string {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n')
+  const out: string[] = []
+  let para: string[] = []
+  let listType: 'ul' | 'ol' | null = null
+
+  const flushPara = () => {
+    if (!para.length) return
+    out.push(`<p>${inlineMd(para.join(' ').trim())}</p>`)
+    para = []
+  }
+  const closeList = () => {
+    if (listType) { out.push(`</${listType}>`); listType = null }
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || ''
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || ''
-  if (!supabaseUrl || !serviceKey) {
-    return fail('Supabase environment is not configured', 500)
+  for (const raw of lines) {
+    const line = raw.trimEnd()
+    const t = line.trim()
+    if (!t) { flushPara(); closeList(); continue }
+    const h = /^(#{1,6})\s+(.*)$/.exec(t)
+    if (h) {
+      flushPara(); closeList()
+      const level = Math.min(h[1].length, 6)
+      out.push(`<h${level}>${inlineMd(h[2].trim())}</h${level}>`)
+      continue
+    }
+    const ul = /^[-*]\s+(.*)$/.exec(t)
+    if (ul) {
+      flushPara()
+      if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul' }
+      out.push(`<li>${inlineMd(ul[1].trim())}</li>`)
+      continue
+    }
+    const ol = /^\d+\.\s+(.*)$/.exec(t)
+    if (ol) {
+      flushPara()
+      if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol' }
+      out.push(`<li>${inlineMd(ol[1].trim())}</li>`)
+      continue
+    }
+    closeList()
+    para.push(t)
   }
-  const supabase = createClient(supabaseUrl, serviceKey)
+  flushPara(); closeList()
+  return out.join('\n')
+}
 
-  const auth = await authenticate(req, supabase)
-  if (!auth.ok) {
-    return fail(auth.error || 'Not allowed', auth.status || 401)
+function inlineMd(text: string): string {
+  let s = escapeHtml(text)
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, href) => `<a href="${safeHref(String(href))}">${String(label)}</a>`)
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>')
+  s = s.replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+  return s
+}
+
+function normalizeCategory(value: unknown, allowed: string[]): string {
+  const wanted = str(value).toLowerCase()
+  if (!wanted) return allowed[0] || 'Digital marketing'
+  const match = allowed.find((c) => c.toLowerCase() === wanted)
+  return match || allowed[0] || str(value) || 'Digital marketing'
+}
+
+function cleanTags(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : str(value).split(',')
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const tag = str(item).toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!tag || seen.has(tag)) continue
+    seen.add(tag)
+    out.push(tag)
+    if (out.length >= 6) break
   }
+  return out
+}
+
+function cleanFaq(value: unknown): Array<{ q: string; a: string }> {
+  if (!Array.isArray(value)) return []
+  return value
+    .map((item) => ({ q: clamp((item as Json)?.q, 220), a: clamp((item as Json)?.a, 900) }))
+    .filter((x) => x.q && x.a)
+    .slice(0, 5)
+}
+
+// ---------- settings / runs ----------
+type Settings = {
+  id: number
+  enabled: boolean
+  mode: 'review' | 'auto'
+  run_hour: number
+  categories: string[]
+  language: string
+  blogger_enabled: boolean
+  blogger_mode: string
+  blogger_draft: boolean
+  use_serpapi: boolean
+  serp_month: string | null
+  serp_used: number
+  last_category_index: number
+  extra_instructions: string | null
+}
+
+type RunRow = {
+  id: string
+  status: string
+  step: string | null
+  state: Json
+  topic: string | null
+  post_id: string | null
+  serp_used: boolean
+  image_credit: string | null
+  message: string | null
+  retries: number
+  started_at: string
+}
+
+function normalizeSettings(row: any): Settings {
+  let cats = DEFAULT_CATEGORIES
+  if (Array.isArray(row?.categories)) {
+    cats = row.categories.map((c: unknown) => str(c)).filter(Boolean)
+  } else if (typeof row?.categories === 'string') {
+    try {
+      const parsed = JSON.parse(row.categories)
+      if (Array.isArray(parsed)) cats = parsed.map((c: unknown) => str(c)).filter(Boolean)
+    } catch { /* keep default */ }
+  }
+  if (!cats.length) cats = DEFAULT_CATEGORIES
+  const mode = row?.mode === 'auto' ? 'auto' : 'review'
+  return {
+    id: 1,
+    enabled: !!row?.enabled,
+    mode,
+    run_hour: Math.min(23, Math.max(0, asInt(row?.run_hour, 9))),
+    categories: cats.slice(0, 10),
+    language: str(row?.language) || 'English',
+    blogger_enabled: row?.blogger_enabled !== false,
+    blogger_mode: str(row?.blogger_mode) || 'teaser',
+    blogger_draft: row?.blogger_draft !== false,
+    use_serpapi: row?.use_serpapi !== false,
+    serp_month: str(row?.serp_month) || null,
+    serp_used: Math.max(0, asInt(row?.serp_used, 0)),
+    last_category_index: asInt(row?.last_category_index, 0),
+    extra_instructions: str(row?.extra_instructions) || null,
+  }
+}
+
+async function ensureSettings(): Promise<Settings> {
+  let row = await sbGetSingle('auto_blog_settings', 'select=*&id=eq.1')
+  if (!row) {
+    try {
+      row = await sbInsert('auto_blog_settings', { id: 1 })
+    } catch {
+      row = await sbGetSingle('auto_blog_settings', 'select=*&id=eq.1')
+    }
+  }
+  if (!row) throw new Error('Could not read auto_blog_settings. Run supabase-auto-blog-agent.sql in SQL Editor.')
+  return normalizeSettings(row)
+}
+
+async function patchSettings(patch: Json): Promise<Settings> {
+  const rows = await sbPatch('auto_blog_settings', 'id=eq.1', { ...patch, updated_at: nowIso() })
+  return normalizeSettings(rows[0] || await ensureSettings())
+}
+
+async function getRun(id: string): Promise<RunRow | null> {
+  const row = await sbGetSingle('auto_blog_runs', `select=*&id=eq.${encodeURIComponent(id)}`)
+  return row as RunRow | null
+}
+
+async function patchRun(id: string, patch: Json): Promise<RunRow> {
+  const rows = await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(id)}`, { ...patch, updated_at: nowIso() })
+  return (rows[0] || await getRun(id)) as RunRow
+}
+
+async function createRun(settings: Settings): Promise<RunRow> {
+  const row = await sbInsert('auto_blog_runs', {
+    status: 'pending',
+    step: 'topic',
+    state: {},
+    retries: 0,
+    message: 'Run created',
+    started_at: nowIso(),
+    updated_at: nowIso(),
+  })
+  return row as RunRow
+}
+
+async function findActiveRun(): Promise<RunRow | null> {
+  const rows = await sbGetRows('auto_blog_runs', "select=*&status=in.(pending,running)&order=created_at.desc&limit=1")
+  return (rows[0] as RunRow) || null
+}
+
+async function hasRunStartedTodayIst(): Promise<boolean> {
+  const today = istDateKey(new Date())
+  // fetch recent runs and check IST date (small table; safe/simple)
+  const rows = await sbGetRows('auto_blog_runs', 'select=id,started_at,status&order=started_at.desc&limit=30')
+  return rows.some((r) => {
+    const s = str(r?.started_at)
+    if (!s) return false
+    const d = new Date(s)
+    if (Number.isNaN(d.getTime())) return false
+    return istDateKey(d) === today
+  })
+}
+
+async function recentTitles(limit = 100): Promise<string[]> {
+  const rows = await sbGetRows('blog_posts', `select=title&order=created_at.desc&limit=${limit}`)
+  return rows.map((r) => str(r?.title)).filter(Boolean)
+}
+
+async function ensureUniqueSlug(base: string): Promise<string> {
+  let slug = seoSlug(base) || `post-${Date.now().toString(36)}`
+  for (let i = 0; i < 40; i++) {
+    const rows = await sbGetRows('blog_posts', `select=id&slug=eq.${encodeURIComponent(slug)}&limit=1`)
+    if (!rows.length) return slug
+    slug = `${seoSlug(base)}-${i + 2}`.replace(/-+$/, '').slice(0, 80)
+  }
+  return `${seoSlug(base)}-${Date.now().toString(36)}`.slice(0, 80)
+}
+
+async function hasDuplicateTitle(title: string): Promise<boolean> {
+  const rows = await sbGetRows('blog_posts', `select=id&title=ilike.${encodeURIComponent(title)}&limit=1`)
+  return rows.length > 0
+}
+
+// ---------- SerpApi ----------
+type SerpItem = { title: string; snippet: string; source: string; link: string; date: string }
+
+async function serpSearch(query: string): Promise<{ items: SerpItem[]; used: number; note: string }> {
+  const key = Deno.env.get('SERPAPI_KEY') || ''
+  if (!key) return { items: [], used: 0, note: 'SERPAPI_KEY missing; skipped research.' }
+  const q = encodeURIComponent(query)
+  // try google_news first
+  const newsUrl = `https://serpapi.com/search.json?engine=google_news&q=${q}&api_key=${encodeURIComponent(key)}`
+  const r1 = await fetch(newsUrl)
+  const d1 = await readJson(r1)
+  if (!r1.ok) {
+    const msg = str((d1 as any)?.error) || `SerpApi error (${r1.status})`
+    throw new Error(msg)
+  }
+  let items = pickSerpNews(d1)
+  let used = 1
+  if (!items.length) {
+    // fallback to google web results last week
+    const webUrl = `https://serpapi.com/search.json?engine=google&q=${q}&tbs=qdr:w&api_key=${encodeURIComponent(key)}`
+    const r2 = await fetch(webUrl)
+    const d2 = await readJson(r2)
+    if (!r2.ok) {
+      const msg = str((d2 as any)?.error) || `SerpApi error (${r2.status})`
+      throw new Error(msg)
+    }
+    items = pickSerpOrganic(d2)
+    used = 2
+  }
+  return { items: items.slice(0, 5), used, note: items.length ? `Found ${items.length} research items.` : 'No SerpApi results; using evergreen topic.' }
+}
+
+function pickSerpNews(data: any): SerpItem[] {
+  const arr = Array.isArray(data?.news_results) ? data.news_results : []
+  return arr.map((n: any) => ({
+    title: clamp(n?.title, 180),
+    snippet: clamp(n?.snippet || n?.highlight?.snippet || '', 400),
+    source: clamp(n?.source?.name || n?.source || '', 120),
+    link: str(n?.link),
+    date: clamp(n?.date || '', 60),
+  })).filter((x: SerpItem) => x.title && x.link && /^https?:\/\//i.test(x.link))
+}
+
+function pickSerpOrganic(data: any): SerpItem[] {
+  const arr = Array.isArray(data?.organic_results) ? data.organic_results : []
+  return arr.map((n: any) => ({
+    title: clamp(n?.title, 180),
+    snippet: clamp(n?.snippet || '', 400),
+    source: clamp(n?.source || n?.displayed_link || '', 120),
+    link: str(n?.link),
+    date: clamp(n?.date || '', 60),
+  })).filter((x: SerpItem) => x.title && x.link && /^https?:\/\//i.test(x.link))
+}
+
+// ---------- Pixabay + Storage ----------
+type PixabayPick = { imageUrl: string; pageUrl: string; user: string; width: number }
+
+async function pickPixabay(query: string, categoryFallback: string): Promise<{ pick: PixabayPick | null; note: string }> {
+  const key = Deno.env.get('PIXABAY_KEY') || ''
+  if (!key) return { pick: null, note: 'PIXABAY_KEY missing; no image.' }
+  const tryQ = [query, categoryFallback].map((s) => str(s)).filter(Boolean)
+  const seen = new Set<string>()
+  for (const q of tryQ) {
+    const k = q.toLowerCase()
+    if (seen.has(k)) continue
+    seen.add(k)
+    const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent(q)}&image_type=photo&orientation=horizontal&safesearch=true&per_page=10&order=popular`
+    const res = await fetch(url)
+    const data = await readJson(res)
+    if (!res.ok) {
+      const msg = str((data as any)?.error) || `Pixabay error (${res.status})`
+      throw new Error(msg)
+    }
+    const hits = Array.isArray((data as any)?.hits) ? (data as any).hits : []
+    const hit = hits.find((h: any) => Number(h?.imageWidth || 0) >= 1000 && str(h?.largeImageURL))
+    if (hit) {
+      return {
+        pick: {
+          imageUrl: str(hit.largeImageURL),
+          pageUrl: str(hit.pageURL),
+          user: str(hit.user) || 'Pixabay',
+          width: Number(hit.imageWidth || 0),
+        },
+        note: `Pixabay image found for "${q}".`,
+      }
+    }
+  }
+  return { pick: null, note: 'No suitable Pixabay image found.' }
+}
+
+async function downloadImage(url: string): Promise<{ bytes: Uint8Array; contentType: string }> {
+  const res = await fetch(url)
+  if (!res.ok) throw new Error(`Image download failed (${res.status})`)
+  const ct = str(res.headers.get('content-type')).toLowerCase() || 'image/jpeg'
+  const ab = await res.arrayBuffer()
+  const bytes = new Uint8Array(ab)
+  if (bytes.length < 1024) throw new Error('Downloaded image is too small.')
+  // cap ~5MB
+  if (bytes.length > 5 * 1024 * 1024) throw new Error('Downloaded image is too large.')
+  return { bytes, contentType: ct.includes('png') ? 'image/png' : ct.includes('webp') ? 'image/webp' : 'image/jpeg' }
+}
+
+async function uploadCoverToStorage(slug: string, srcUrl: string): Promise<string> {
+  const { bytes, contentType } = await downloadImage(srcUrl)
+  const ext = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg'
+  const path = `blog/auto-${slug || Date.now().toString(36)}.${ext}`
+  await sbUpload('portfolio', path, bytes, contentType)
+  return sbPublicUrl('portfolio', path)
+}
+
+// ---------- content generation (step machine) ----------
+function systemPrompt(language: string, extra: string | null): string {
+  const base = [
+    `You are an SEO blog writer for Sachin Moun's blog.`,
+    `Write in ${language || 'English'}, simple and honest, for beginners.`,
+    'Rules:',
+    '- Use ONLY the provided research items and widely known general knowledge.',
+    '- Never invent statistics, versions, dates, prices, quotes, or links.',
+    '- Never copy sentences from sources; rewrite in your own words.',
+    '- NEVER write first-person experience claims like "I tested", "in my class", "I tried".',
+    '- Do not promise guaranteed results. No legal/medical/financial advice.',
+    '- Use Markdown. No H1. Use H2 and H3. Short paragraphs and bullet lists.',
+    '- Return ONLY valid JSON when asked for JSON. No markdown fences.',
+  ]
+  if (str(extra)) base.push(`Extra instructions (follow if safe): ${str(extra).slice(0, 500)}`)
+  return base.join('\n')
+}
+
+function cleanSources(items: unknown): SerpItem[] {
+  if (!Array.isArray(items)) return []
+  const out: SerpItem[] = []
+  const seen = new Set<string>()
+  for (const it of items) {
+    const link = str((it as any)?.link)
+    if (!/^https?:\/\//i.test(link) || seen.has(link)) continue
+    seen.add(link)
+    out.push({
+      title: clamp((it as any)?.title, 180),
+      snippet: clamp((it as any)?.snippet, 400),
+      source: clamp((it as any)?.source, 120),
+      link,
+      date: clamp((it as any)?.date, 60),
+    })
+    if (out.length >= 5) break
+  }
+  return out
+}
+
+function topicPrompt(category: string, language: string, research: SerpItem[], recent: string[], extra: string | null): string {
+  const researchBlock = research.length
+    ? research.map((r, i) => `${i + 1}. ${r.title} | ${r.source} | ${r.date}\n${r.snippet}\n${r.link}`).join('\n\n')
+    : '(no live research; pick an evergreen beginner topic in this category)'
+  const recentBlock = recent.slice(0, 100).map((t) => `- ${t}`).join('\n')
+  return [
+    `Pick ONE specific, beginner-friendly blog topic for category: ${category}.`,
+    `Language: ${language || 'English'}.`,
+    'Avoid duplicating or being too similar to these existing titles:',
+    recentBlock || '(none)',
+    '',
+    'Research items (only use these as sources; you may ignore irrelevant ones):',
+    researchBlock,
+    '',
+    'Return JSON with this exact shape:',
+    '{"title":"40-65 char SEO title","focus_keyword":"2-5 words","target_reader":"who this is for","image_query":"1-3 English words for stock photo","research_used":[{"title":"...","snippet":"...","source":"...","link":"...","date":"..."}]}',
+    'Rules: title 40-65 chars. image_query 1-3 English words. research_used must be a subset of the provided research items (empty array if none used). No extra keys.',
+    extra ? `Extra instructions: ${str(extra).slice(0, 300)}` : '',
+  ].filter(Boolean).join('\n')
+}
+
+function outlinePrompt(state: Json): string {
+  const research = cleanSources(state.research_items)
+  const rb = research.length ? research.map((r, i) => `${i + 1}. ${r.title} - ${r.snippet} (${r.source}) ${r.link}`).join('\n') : '(no live research; use general knowledge)'
+  return [
+    `Create an outline for this blog post.`,
+    `Title: ${str(state.title)}`,
+    `Focus keyword: ${str(state.focus_keyword)}`,
+    `Target reader: ${str(state.target_reader)}`,
+    `Language: ${str(state.language) || 'English'}`,
+    'Research:',
+    rb,
+    '',
+    'Return JSON:',
+    '{"h2":["...","...","...","...","..."],"intro_hook":"one sentence hook","conclusion_angle":"one sentence angle"}',
+    'Rules: 5-7 H2 items. Practical, beginner-friendly. No H1. No links. No invented facts.',
+  ].join('\n')
+}
+
+function sectionPrompt(state: Json, section: { kind: string; h2?: string; index?: number; total?: number }): string {
+  const research = cleanSources(state.research_items)
+  const rb = research.length ? research.map((r) => `- ${r.title}: ${r.snippet}`).join('\n') : '(no live research; use general knowledge only)'
+  const prev = str(state.draft_so_far)
+  const prevTail = prev.length > 1200 ? prev.slice(-1200) : prev
+  const common = [
+    `Title: ${str(state.title)}`,
+    `Focus keyword: ${str(state.focus_keyword)}`,
+    `Target reader: ${str(state.target_reader)}`,
+    `Language: ${str(state.language) || 'English'}`,
+    `Research notes (do not copy; do not invent facts):`,
+    rb,
+    prevTail ? `\nAlready written (continue, do not repeat):\n${prevTail}` : '',
+  ].join('\n')
+
+  if (section.kind === 'intro') {
+    return `${common}\n\nWrite the INTRO section in Markdown (no H1). 80-140 words. Include the focus keyword naturally in the first 2-3 lines. Be clear and useful for beginners. Return JSON: {"markdown":"..."}`
+  }
+  if (section.kind === 'conclusion') {
+    return `${common}\n\nWrite the CONCLUSION section in Markdown with H2 heading "## Conclusion" (or a natural equivalent in ${str(state.language) || 'English'}). 80-140 words. End with this exact final line: [Contact me](/#contact)\nReturn JSON: {"markdown":"..."}`
+  }
+  // h2 section
+  return `${common}\n\nWrite section ${Number(section.index) + 1} of ${section.total} as Markdown starting with this exact H2 heading: ## ${str(section.h2)}\n120-180 words. Simple, practical, beginner-friendly. Use bullets if helpful. No links. No invented stats/dates/prices/quotes. Return JSON: {"markdown":"..."}`
+}
+
+function seoPrompt(state: Json, fullMarkdown: string): string {
+  const research = cleanSources(state.research_items)
+  const rb = research.length ? research.map((r) => `- ${r.title} (${r.source}) ${r.link}`).join('\n') : '(no research links)'
+  return [
+    'Create SEO fields for this blog post.',
+    `Title: ${str(state.title)}`,
+    `Focus keyword: ${str(state.focus_keyword)}`,
+    `Language: ${str(state.language) || 'English'}`,
+    `Research links available:\n${rb}`,
+    '',
+    'Article (for context):',
+    fullMarkdown.slice(0, 6000),
+    '',
+    'Return JSON with this exact shape:',
+    '{"slug":"3-6-words","meta_title":"max 60 chars, format: Title | Sachin Moun","meta_description":"140-160 chars","excerpt":"max 200 chars","tags":["lowercase","tags"],"category":"one category name","cover_alt":"5-15 words describing cover image","faq":[{"q":"...","a":"..."},{"q":"...","a":"..."},{"q":"...","a":"..."}],"facts":["fact 1","fact 2"]}',
+    'Rules: 3-6 lowercase tags. slug 3-6 words. FAQ 3-5 items with short honest answers. facts = list any numbers/names/dates mentioned (empty array if none). No invented facts.',
+  ].join('\n')
+}
+
+// ---------- step implementations ----------
+async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
+  const cats = settings.categories.length ? settings.categories : DEFAULT_CATEGORIES
+  const idx = Math.abs(asInt(settings.last_category_index, 0)) % cats.length
+  const category = cats[idx]
+  const nextIndex = (idx + 1) % cats.length
+
+  // monthly counter reset
+  const mKey = monthKey(new Date())
+  let serpMonth = settings.serp_month || mKey
+  let serpUsed = settings.serp_used || 0
+  if (serpMonth !== mKey) { serpMonth = mKey; serpUsed = 0 }
+
+  // update category rotation now (idempotent per run creation)
+  await patchSettings({ last_category_index: nextIndex, serp_month: serpMonth, serp_used: serpUsed })
+
+  const state: Json = {
+    category,
+    category_index: idx,
+    language: settings.language || 'English',
+    serp_month: serpMonth,
+    serp_used_before: serpUsed,
+    serp_calls: 0,
+    research_items: [],
+    research_note: '',
+    draft_so_far: '',
+    sections: [],
+    section_index: 0,
+  }
+
+  await patchRun(run.id, {
+    status: 'running',
+    step: 'research',
+    topic: category,
+    message: `Category picked: ${category}. Starting research...`,
+    state,
+    retries: 0,
+  })
+  return { state, message: `Category selected: ${category}` }
+}
+
+async function stepResearch(run: RunRow, settings: Settings): Promise<Json> {
+  const state = (run.state || {}) as Json
+  const category = str(state.category) || (settings.categories[0] || DEFAULT_CATEGORIES[0])
+
+  const mKey = monthKey(new Date())
+  let serpMonth = str(state.serp_month) || settings.serp_month || mKey
+  let serpUsed = asInt(state.serp_used_before, settings.serp_used || 0)
+  if (serpMonth !== mKey) { serpMonth = mKey; serpUsed = 0 }
+
+  let research: SerpItem[] = []
+  let serpCalls = 0
+  let researchNote = 'Research skipped (disabled or limit reached).'
+  const canSerp = settings.use_serpapi && !!Deno.env.get('SERPAPI_KEY') && (serpUsed + 2) <= 240
+  if (canSerp) {
+    try {
+      const r = await serpSearch(`${category} beginner tips`)
+      research = r.items
+      serpCalls = r.used
+      researchNote = r.note
+    } catch (err) {
+      research = []
+      serpCalls = 0
+      researchNote = `SerpApi failed, continuing without research: ${err instanceof Error ? err.message : 'error'}`
+    }
+  } else if (settings.use_serpapi && !!Deno.env.get('SERPAPI_KEY') && serpUsed >= 240) {
+    researchNote = 'SerpApi monthly limit reached (240). Continuing without research.'
+  } else if (!Deno.env.get('SERPAPI_KEY')) {
+    researchNote = 'SERPAPI_KEY missing. Continuing without research.'
+  }
+
+  const newSerpUsed = serpUsed + serpCalls
+  await patchSettings({ serp_month: serpMonth, serp_used: newSerpUsed })
+
+  // pick topic with Groq using research
+  const recent = await recentTitles(100)
+  const prompt = topicPrompt(category, str(state.language) || settings.language, research, recent, settings.extra_instructions)
+  const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
+  const data = parseJsonText(raw)
+
+  const allowed = new Set(research.map((r) => r.link))
+  const usedResearch = cleanSources(data.research_used).filter((r) => allowed.has(r.link))
+
+  const title = clamp(data.title, 90)
+  if (!title || title.length < 20) throw new Error('AI did not return a valid topic title.')
+  const focus = clamp(data.focus_keyword, 80) || clamp(title.split(' ').slice(0, 4).join(' '), 80)
+  const targetReader = clamp(data.target_reader, 120) || 'Beginners'
+  const imageQuery = clamp(data.image_query, 60).split(/\s+/).slice(0, 3).join(' ') || category.split(/\s+/).slice(0, 2).join(' ')
+
+  const nextState: Json = {
+    ...state,
+    title,
+    focus_keyword: focus,
+    target_reader: targetReader,
+    image_query: imageQuery,
+    research_items: usedResearch,
+    research_note: researchNote,
+    serp_calls: serpCalls,
+    serp_used_after: newSerpUsed,
+  }
+
+  await patchRun(run.id, {
+    status: 'running',
+    step: 'outline',
+    topic: title,
+    serp_used: serpCalls > 0,
+    message: `Topic picked: ${title}. ${researchNote}`,
+    state: nextState,
+    retries: 0,
+  })
+  return { state: nextState, message: `Topic ready: ${title}` }
+}
+
+async function stepOutline(run: RunRow, settings: Settings): Promise<Json> {
+  const state = (run.state || {}) as Json
+  const prompt = outlinePrompt(state)
+  const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
+  const data = parseJsonText(raw)
+  const h2 = Array.isArray(data.h2) ? data.h2.map((x: unknown) => clamp(x, 120)).filter(Boolean).slice(0, 7) : []
+  const finalH2 = h2.length >= 3 ? h2 : [`What is ${str(state.focus_keyword) || 'this topic'}`, `Why it matters`, `How to get started`, `Common mistakes to avoid`, `Tips for beginners`]
+  const sections: Array<{ kind: string; h2?: string }> = [{ kind: 'intro' }, ...finalH2.map((x) => ({ kind: 'h2', h2: x })), { kind: 'conclusion' }]
+  const nextState = { ...state, outline: finalH2, sections, section_index: 0, draft_so_far: '' }
+  await patchRun(run.id, { status: 'running', step: 'section', state: nextState, message: `Outline ready (${finalH2.length} sections).`, retries: 0 })
+  return { state: nextState }
+}
+
+async function stepSection(run: RunRow, settings: Settings): Promise<Json> {
+  const state = (run.state || {}) as Json
+  const sections = Array.isArray(state.sections) ? state.sections as any[] : []
+  const idx = asInt(state.section_index, 0)
+  if (!sections.length) throw new Error('Missing outline sections.')
+  if (idx >= sections.length) {
+    await patchRun(run.id, { step: 'seo', status: 'running', message: 'All sections written.', retries: 0 })
+    return { state }
+  }
+  const sec = sections[idx] || {}
+  const prompt = sectionPrompt(state, { kind: str(sec.kind) || 'h2', h2: str(sec.h2), index: idx, total: sections.length })
+  const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
+  const data = parseJsonText(raw)
+  let md = str(data.markdown).trim()
+  if (!md) throw new Error('AI returned empty section.')
+  // strip accidental H1
+  md = md.replace(/^#\s+.*$/m, '').trim()
+  // ensure H2 heading for h2 sections
+  if (sec.kind === 'h2') {
+    const want = `## ${str(sec.h2)}`
+    if (!/^##\s+/m.test(md)) md = `${want}\n\n${md}`
+  }
+  if (sec.kind === 'intro') {
+    md = md.replace(/^##\s+.*$/m, '').trim() // intro should not start with H2
+  }
+  if (sec.kind === 'conclusion') {
+    if (!/^##\s+/m.test(md)) md = `## Conclusion\n\n${md}`
+    if (!md.includes('/#contact')) md = md.trimEnd() + '\n\n[Contact me](/#contact)'
+  }
+
+  const prev = str(state.draft_so_far)
+  const combined = prev ? `${prev}\n\n${md.trim()}` : md.trim()
+  const nextIndex = idx + 1
+  const nextState = { ...state, draft_so_far: combined, section_index: nextIndex }
+  const nextStep = nextIndex >= sections.length ? 'seo' : 'section'
+  await patchRun(run.id, { state: nextState, step: nextStep, status: 'running', message: `Section ${nextIndex}/${sections.length} done.`, retries: 0 })
+  return { state: nextState }
+}
+
+function buildSourcesMarkdown(state: Json): string {
+  const research = cleanSources(state.research_items)
+  const lines: string[] = []
+  lines.push('## Sources')
+  if (research.length) {
+    for (const r of research) {
+      const label = r.title || r.source || r.link
+      lines.push(`- [${label.replace(/\[/g, '(').replace(/\]/g, ')')}](${r.link})${r.source ? ` (${r.source})` : ''}`)
+    }
+  } else {
+    lines.push('- No live web sources used for this post. It is based on general, widely known information.')
+  }
+  return lines.join('\n')
+}
+
+function buildCoverCreditMarkdown(state: Json): string | null {
+  const credit = (state.image_credit as Json | null) || null
+  const user = str(credit?.user)
+  const page = str(credit?.pageUrl)
+  if (!user || !page) return null
+  return `Cover image: photo by [${user}](${page}) on [Pixabay](https://pixabay.com/)`
+}
+
+async function stepSeo(run: RunRow, settings: Settings): Promise<Json> {
+  const state = (run.state || {}) as Json
+  let draft = str(state.draft_so_far).trim()
+  if (!draft) throw new Error('Draft is empty before SEO step.')
+  // make sure conclusion has contact line
+  if (!draft.includes('/#contact')) {
+    draft = draft.trimEnd() + '\n\n[Contact me](/#contact)'
+  }
+  // attach sources/credit (will be finalized after image step too, but safe to keep)
+  const sourcesMd = buildSourcesMarkdown(state)
+  if (!/##\s+Sources\b/i.test(draft)) {
+    draft = `${draft.trim()}\n\n${sourcesMd}`
+  }
+  const credit = buildCoverCreditMarkdown(state)
+  if (credit && !/Cover image:/i.test(draft)) {
+    draft = `${draft.trim()}\n\n${credit}`
+  }
+  state.draft_so_far = draft
+
+  const prompt = seoPrompt(state, draft)
+  const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
+  const data = parseJsonText(raw)
+
+  const metaTitleRaw = clamp(data.meta_title, 80) || clamp(state.title, 60)
+  const metaTitle = metaTitleRaw.includes('Sachin Moun') ? metaTitleRaw.slice(0, 60).trim() : `${clamp(metaTitleRaw, 60 - ' | Sachin Moun'.length)} | Sachin Moun`.slice(0, 70)
+  let metaDesc = clamp(data.meta_description, 170)
+  if (metaDesc.length < 140) {
+    const extra = ` Learn ${str(state.focus_keyword) || 'this topic'} in simple steps.`
+    metaDesc = clamp(metaDesc + extra, 160)
+  }
+  if (metaDesc.length > 160) metaDesc = metaDesc.slice(0, 160).trim()
+  const excerpt = clamp(data.excerpt, 200) || clamp(metaDesc, 200)
+  const slug = await ensureUniqueSlug(str(data.slug) || str(state.title))
+  const tags = cleanTags(data.tags)
+  const category = normalizeCategory(data.category || state.category, settings.categories.length ? settings.categories : DEFAULT_CATEGORIES)
+  const coverAlt = clamp(data.cover_alt, 120) || clamp(`${str(state.title)} cover image`, 120)
+  const faq = cleanFaq(data.faq)
+  const facts = Array.isArray(data.facts) ? data.facts.map((f: unknown) => clamp(f, 240)).filter(Boolean).slice(0, 30) : []
+
+  const nextState = {
+    ...state,
+    draft_so_far: draft,
+    slug,
+    meta_title: metaTitle,
+    meta_description: metaDesc,
+    excerpt,
+    tags: tags.length ? tags : [str(state.focus_keyword).toLowerCase()].filter(Boolean).slice(0, 3),
+    category,
+    cover_alt: coverAlt,
+    faq: faq.length ? faq : defaultFaq(str(state.title), str(state.focus_keyword)),
+    facts,
+  }
+  await patchRun(run.id, { state: nextState, step: 'image', status: 'running', message: 'SEO fields ready.', retries: 0 })
+  return { state: nextState }
+}
+
+function defaultFaq(title: string, keyword: string): Array<{ q: string; a: string }> {
+  const k = keyword || title || 'this topic'
+  return [
+    { q: `What is ${k}?`, a: `${k} is explained in simple terms in this post so beginners can understand it clearly.` },
+    { q: `Who should read this guide?`, a: `This guide is for beginners who want a simple, practical overview of ${k}.` },
+    { q: `How do I get started?`, a: `Start with the basics, follow the steps in this article, and keep your approach simple and consistent.` },
+  ]
+}
+
+async function stepImage(run: RunRow, settings: Settings): Promise<Json> {
+  const state = (run.state || {}) as Json
+  const query = str(state.image_query) || str(state.category) || 'digital marketing'
+  let image: PixabayPick | null = null
+  let note = ''
+  try {
+    const r = await pickPixabay(query, str(state.category) || 'technology')
+    image = r.pick
+    note = r.note
+  } catch (err) {
+    note = `Pixabay lookup failed: ${err instanceof Error ? err.message : 'error'}`
+  }
+
+  let coverUrl: string | null = null
+  let imageCredit: { user: string; pageUrl: string } | null = null
+  if (image) {
+    try {
+      coverUrl = await uploadCoverToStorage(str(state.slug) || 'post', image.imageUrl)
+      imageCredit = { user: image.user, pageUrl: image.pageUrl }
+      note = `Image uploaded to Storage (${image.user}).`
+    } catch (err) {
+      note = `Image download/upload failed: ${err instanceof Error ? err.message : 'error'}`
+      coverUrl = null
+      imageCredit = null
+    }
+  }
+
+  // refresh sources/credit lines in markdown
+  let draft = str(state.draft_so_far)
+  // remove old cover credit line if any
+  draft = draft.replace(/\n?Cover image:.*$/im, '').trim()
+  const creditLine = imageCredit ? `Cover image: photo by [${imageCredit.user}](${imageCredit.pageUrl}) on [Pixabay](https://pixabay.com/)` : ''
+  if (creditLine) draft = `${draft}\n\n${creditLine}`
+  // ensure sources section exists
+  if (!/##\s+Sources\b/i.test(draft)) {
+    draft = `${draft}\n\n${buildSourcesMarkdown(state)}`
+    if (creditLine) draft = `${draft}\n\n${creditLine}`
+  }
+
+  const nextState = { ...state, draft_so_far: draft, cover_image_url: coverUrl, image_credit: imageCredit, image_note: note }
+  await patchRun(run.id, { state: nextState, step: 'save', status: 'running', image_credit: imageCredit ? `${imageCredit.user} (${imageCredit.pageUrl})` : null, message: note, retries: 0 })
+  return { state: nextState }
+}
+
+function contentChecks(state: Json): { ok: boolean; reasons: string[] } {
+  const reasons: string[] = []
+  const md = str(state.draft_so_far)
+  const words = countWords(md)
+  const h2Count = (md.match(/^##\s+/gm) || []).length
+  if (words < 700) reasons.push(`too short (${words} words)`)
+  if (h2Count < 3) reasons.push(`only ${h2Count} H2 headings`)
+  if (!str(state.cover_image_url)) reasons.push('missing cover image')
+  if (!str(state.slug)) reasons.push('missing slug')
+  if (!str(state.title)) reasons.push('missing title')
+  return { ok: reasons.length === 0, reasons }
+}
+
+async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
+  const state = (run.state || {}) as Json
+  const title = str(state.title)
+  const slug = await ensureUniqueSlug(str(state.slug) || title)
+  state.slug = slug
+
+  // final markdown/html
+  let md = str(state.draft_so_far).trim()
+  // ensure sources and contact
+  if (!/##\s+Sources\b/i.test(md)) md = `${md}\n\n${buildSourcesMarkdown(state)}`
+  const credit = (state.image_credit as Json | null)
+  if (credit?.user && credit?.pageUrl && !/Cover image:/i.test(md)) {
+    md = `${md}\n\nCover image: photo by [${str(credit.user)}](${str(credit.pageUrl)}) on [Pixabay](https://pixabay.com/)`
+  }
+  if (!md.includes('/#contact')) md = md + '\n\n[Contact me](/#contact)'
+
+  // one final duplicate guard
+  if (await hasDuplicateTitle(title)) {
+    await patchRun(run.id, { status: 'failed', step: 'save', message: `Duplicate title detected: ${title}`, finished_at: nowIso() })
+    return { state, done: true, terminal: 'failed' }
+  }
+
+  const checks = contentChecks({ ...state, draft_so_far: md })
+  let status: 'draft' | 'published' = 'draft'
+  let runStatus: 'needs_approval' | 'done' = 'needs_approval'
+  let message = ''
+
+  if (settings.mode === 'auto' && checks.ok) {
+    status = 'published'
+    runStatus = 'done'
+    message = 'Auto-published (passed checks).'
+  } else if (settings.mode === 'auto' && !checks.ok) {
+    status = 'draft'
+    runStatus = 'needs_approval'
+    message = `Kept as draft (auto checks failed: ${checks.reasons.join(', ')}).`
+  } else {
+    status = 'draft'
+    runStatus = 'needs_approval'
+    message = 'Draft ready for review.'
+  }
+
+  const now = nowIso()
+  const words = countWords(md)
+  const readingTime = Math.max(1, Math.round(words / 200))
+  const faq = cleanFaq(state.faq)
+  const tags = cleanTags(state.tags)
+  const sources = cleanSources(state.research_items)
+  const coverUrl = str(state.cover_image_url) || null
+  const imageCreditText = credit?.user && credit?.pageUrl ? `Photo by ${str(credit.user)} on Pixabay (${str(credit.pageUrl)})` : null
+
+  const payload: Json = {
+    title,
+    slug,
+    excerpt: clamp(state.excerpt, 200) || clamp(str(state.meta_description), 200),
+    content: md,
+    content_html: mdToHtml(md),
+    cover_image_url: coverUrl,
+    cover_alt: clamp(state.cover_alt, 160) || clamp(`${title} cover image`, 120),
+    category: str(state.category) || (settings.categories[0] || 'Digital marketing'),
+    tags,
+    status,
+    published_at: status === 'published' ? now : null,
+    seo_title: clamp(state.meta_title, 70) || `${clamp(title, 45)} | Sachin Moun`,
+    seo_description: clamp(state.meta_description, 160),
+    faq,
+    author: 'Sachin Moun',
+    reading_time: readingTime,
+    focus_keyword: str(state.focus_keyword) || title,
+    target_reader: str(state.target_reader) || 'Beginners',
+    language: str(state.language) || 'English',
+    facts: (Array.isArray(state.facts) ? state.facts : []).map((f: unknown) => ({ text: clamp(f, 240) })).filter((x: any) => x.text),
+    facts_checked: false,
+    noindex: status !== 'published',
+    auto_generated: true,
+    sources,
+    image_credit: imageCreditText,
+    post_to_blogger: !!settings.blogger_enabled,
+    blogger_mode: settings.blogger_mode || 'teaser',
+    blogger_draft: settings.blogger_draft !== false,
+    updated_at: now,
+  }
+
+  const post = await sbInsert('blog_posts', payload)
+
+  await patchRun(run.id, {
+    status: runStatus,
+    step: 'save',
+    post_id: str(post?.id) || null,
+    image_credit: imageCreditText,
+    message,
+    finished_at: now,
+    state: { ...state, saved_post_id: post?.id || null, saved_status: status, content_checks: checks },
+    retries: 0,
+  })
+
+  return { state, done: true, terminal: runStatus, post_id: post?.id || null }
+}
+
+// ---------- dispatcher ----------
+async function runStep(run: RunRow, settings: Settings): Promise<Json> {
+  const step = str(run.step) || 'topic'
+  if (step === 'topic') return stepTopic(run, settings)
+  if (step === 'research') return stepResearch(run, settings)
+  if (step === 'outline') return stepOutline(run, settings)
+  if (step === 'section') return stepSection(run, settings)
+  if (step === 'seo') return stepSeo(run, settings)
+  if (step === 'image') return stepImage(run, settings)
+  if (step === 'save') return stepSave(run, settings)
+  // unknown step: reset to topic
+  await patchRun(run.id, { step: 'topic', status: 'pending', message: `Unknown step "${step}", reset to topic.` })
+  return { reset: true }
+}
+
+async function processRun(run: RunRow, settings: Settings): Promise<Json> {
+  const current = await getRun(run.id)
+  if (!current) return { ok: false, error: 'Run not found.' }
+  if (['done', 'failed', 'needs_approval'].includes(str(current.status))) {
+    return { ok: true, run_id: current.id, status: current.status, step: current.step, message: current.message || 'Run already finished.' }
+  }
+  try {
+    await patchRun(current.id, { status: 'running', message: `Running step: ${str(current.step) || 'topic'}` })
+    const before = (await getRun(current.id)) as RunRow
+    const result = await runStep(before, settings)
+    const after = await getRun(current.id)
+    return {
+      ok: true,
+      run_id: current.id,
+      status: after?.status || 'running',
+      step: after?.step || null,
+      topic: after?.topic || null,
+      post_id: after?.post_id || null,
+      message: after?.message || str((result as any)?.message) || 'Step completed.',
+      image_credit: after?.image_credit || null,
+    }
+  } catch (err) {
+    const e = err as any
+    const msg = str(e?.message || err) || 'Step failed.'
+    const retries = asInt(current.retries, 0) + 1
+    if (isRateLimit(err)) {
+      // wait for next tick; do not burn retries hard, but record
+      await patchRun(current.id, { status: 'pending', retries: Math.min(retries, MAX_RETRIES), message: `Rate limited (429). Will retry on next tick. ${msg}`.slice(0, 500) })
+      return { ok: true, run_id: current.id, status: 'pending', step: current.step, message: 'Rate limited (429). Will retry on next tick.', rate_limited: true }
+    }
+    if (retries >= MAX_RETRIES) {
+      await patchRun(current.id, { status: 'failed', retries, finished_at: nowIso(), message: msg.slice(0, 500) })
+      return { ok: false, run_id: current.id, status: 'failed', step: current.step, error: msg, retries }
+    }
+    await patchRun(current.id, { status: 'pending', retries, message: `Step failed, will retry (${retries}/${MAX_RETRIES}): ${msg}`.slice(0, 500) })
+    return { ok: false, run_id: current.id, status: 'pending', step: current.step, error: msg, retries, will_retry: true }
+  }
+}
+
+async function handleStatus() {
+  const settings = await ensureSettings()
+  const runs = await sbGetRows('auto_blog_runs', 'select=id,status,step,topic,post_id,message,serp_used,image_credit,retries,started_at,finished_at,updated_at&order=started_at.desc&limit=10')
+  const active = runs.find((r) => ['pending', 'running'].includes(str(r.status))) || null
+  const now = new Date()
+  return ok({
+    settings: {
+      enabled: settings.enabled,
+      mode: settings.mode,
+      run_hour: settings.run_hour,
+      categories: settings.categories,
+      language: settings.language,
+      blogger_enabled: settings.blogger_enabled,
+      blogger_mode: settings.blogger_mode,
+      blogger_draft: settings.blogger_draft,
+      use_serpapi: settings.use_serpapi,
+      serp_month: settings.serp_month,
+      serp_used: settings.serp_used,
+      serp_limit: 250,
+      last_category_index: settings.last_category_index,
+    },
+    server_time_ist: istParts(now),
+    active_run: active,
+    recent_runs: runs,
+  })
+}
+
+async function handleTick(trigger: 'tick' | 'run') {
+  const settings = await ensureSettings()
+  const active = await findActiveRun()
+
+  if (active) {
+    const result = await processRun(active, settings)
+    return json({ ...result, tick: true, continued: true }, 200)
+  }
+
+  // no active run: maybe start a new one
+  if (trigger === 'tick') {
+    if (!settings.enabled) return ok({ skipped: 'disabled', message: 'Auto blog is disabled.' })
+    const hourNow = istHour(new Date())
+    if (hourNow < settings.run_hour) {
+      return ok({ skipped: 'not_time', message: `Not time yet (IST hour ${hourNow}, scheduled ${settings.run_hour}:00).` })
+    }
+    const startedToday = await hasRunStartedTodayIst()
+    if (startedToday) return ok({ skipped: 'already_ran_today', message: 'A run already started today (IST).' })
+  }
+
+  // trigger=run (manual) OR tick is due
+  const run = await createRun(settings)
+  const result = await processRun(run, settings)
+  return json({ ...result, tick: true, started_new: true }, 200)
+}
+
+async function handleTestSerp() {
+  const settings = await ensureSettings()
+  const key = Deno.env.get('SERPAPI_KEY') || ''
+  if (!key) return bad('SERPAPI_KEY is missing in function secrets.')
+  const mKey = monthKey(new Date())
+  let serpUsed = settings.serp_month === mKey ? (settings.serp_used || 0) : 0
+  const q = encodeURIComponent('AI marketing news')
+  const url = `https://serpapi.com/search.json?engine=google_news&q=${q}&api_key=${encodeURIComponent(key)}`
+  const res = await fetch(url)
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data as any)?.error) || `SerpApi error (${res.status})`
+    return bad(`SerpApi test failed: ${msg}`)
+  }
+  const count = Array.isArray((data as any)?.news_results) ? (data as any).news_results.length : 0
+  // count this test as 1 usage
+  serpUsed = serpUsed + 1
+  await patchSettings({ serp_month: mKey, serp_used: serpUsed })
+  const remaining = Math.max(0, 250 - serpUsed)
+  return ok({ test: 'serpapi', results: count, serp_used: serpUsed, remaining, month: mKey, message: `SerpApi OK. Results: ${count}. Remaining this month: ${remaining}.` })
+}
+
+async function handleTestPixabay() {
+  const key = Deno.env.get('PIXABAY_KEY') || ''
+  if (!key) return bad('PIXABAY_KEY is missing in function secrets.')
+  const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent('digital marketing')}&image_type=photo&orientation=horizontal&safesearch=true&per_page=5`
+  const res = await fetch(url)
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data as any)?.error) || `Pixabay error (${res.status})`
+    return bad(`Pixabay test failed: ${msg}`)
+  }
+  const hits = Array.isArray((data as any)?.hits) ? (data as any).hits.length : 0
+  return ok({ test: 'pixabay', hits, message: `Pixabay OK. Hits: ${hits}.` })
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
+  if (req.method !== 'POST') return bad('Method not allowed. Use POST.')
+
+  const auth = await authenticate(req)
+  if (!auth.ok) return bad(auth.message)
 
   let body: Json = {}
   try {
@@ -509,231 +1348,19 @@ Deno.serve(async req => {
   } catch {
     body = {}
   }
-  const force = auth.isAdmin && body.force === true
 
-  let settings: Settings
+  const actionRaw = str(body.action).toLowerCase()
+  const action = actionRaw || (body.force === true ? 'run' : 'run')
   try {
-    settings = await ensureSettings(supabase)
+    if (action === 'status') return await handleStatus()
+    if (action === 'test_serp') return await handleTestSerp()
+    if (action === 'test_pixabay') return await handleTestPixabay()
+    if (action === 'tick') return await handleTick('tick')
+    if (action === 'run') return await handleTick('run')
+    return bad(`Unknown action: ${action}. Use run, tick, status, test_serp, or test_pixabay.`)
   } catch (err) {
-    return fail(err instanceof Error ? err.message : 'Could not load settings', 500)
-  }
-
-  if (!settings.enabled && !force) {
-    return json({ ok: true, skipped: 'disabled' })
-  }
-
-  let locked = false
-  try {
-    locked = await acquireLock(supabase)
-  } catch (err) {
-    return fail(err instanceof Error ? err.message : 'Could not start Auto Blog', 500)
-  }
-  if (!locked) {
-    return json({ ok: true, skipped: 'busy' })
-  }
-
-  const mode = str((settings as any).schedule_mode) || 'interval'
-  const now = new Date()
-
-  let topic: Topic | null = null
-  try {
-    if (mode === 'exact') {
-      const { data, error } = await supabase
-        .from('blog_topics')
-        .select('*')
-        .eq('status', 'queued')
-        .not('scheduled_at', 'is', null)
-        .lte('scheduled_at', now.toISOString())
-        .order('scheduled_at', { ascending: true })
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle()
-      if (error) throw new Error(`Could not read the topic queue: ${error.message}`)
-      topic = data as Topic | null
-      if (!topic) {
-        const { data: anyQueued } = await supabase.from('blog_topics').select('id').eq('status', 'queued').limit(1).maybeSingle()
-        await releaseLock(supabase)
-        return json({ ok: true, skipped: anyQueued ? 'not_due' : 'no_topics' })
-      }
-    } else {
-      if (!force) {
-        const due = mode === 'daily' ? isDailyDue(settings, now) : isIntervalDue(settings, now)
-        if (!due) {
-          await releaseLock(supabase)
-          return json({ ok: true, skipped: 'not_due' })
-        }
-      }
-      const { data, error } = await supabase
-        .from('blog_topics')
-        .select('*')
-        .eq('status', 'queued')
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle()
-      if (error) throw new Error(`Could not read the topic queue: ${error.message}`)
-      topic = data as Topic | null
-    }
-  } catch (err) {
-    await releaseLock(supabase)
-    return fail(err instanceof Error ? err.message : 'Could not read the topic queue', 500)
-  }
-
-  if (!topic) {
-    await releaseLock(supabase)
-    return json({ ok: true, skipped: 'no_topics' })
-  }
-
-  const startedAt = new Date().toISOString()
-
-  try {
-    let categoryOptions: string[] = []
-    try {
-      const { data: catRows } = await supabase.from('blog_categories').select('name').order('name', { ascending: true })
-      const seen = new Set<string>()
-      for (const row of (catRows || [])) {
-        const name = str((row as any).name)
-        const key = name.toLowerCase()
-        if (name && !seen.has(key)) { seen.add(key); categoryOptions.push(name) }
-      }
-    } catch { /* table may not exist yet */ }
-    for (const name of ['Digital Marketing', 'AI', 'SEO', 'Social Media', 'Web Development', 'Video Editing']) {
-      const key = name.toLowerCase()
-      if (!categoryOptions.find(c => c.toLowerCase() === key)) categoryOptions.push(name)
-    }
-
-    const defaultCategory = str((settings as any).default_category)
-    const topicCategoryRaw = str((topic as any).category)
-    let forcedCategory: string | null = null
-    if (topicCategoryRaw && topicCategoryRaw.toLowerCase() !== 'ai') {
-      forcedCategory = topicCategoryRaw
-    } else if (topicCategoryRaw.toLowerCase() === 'ai') {
-      forcedCategory = null
-    } else {
-      forcedCategory = defaultCategory || null
-    }
-
-    const targetReader = str((topic as any).target_reader) || str((settings as any).target_reader) || DEFAULT_TARGET_READER
-    const draft = await generateDraft(topic.topic, {
-      targetReader,
-      category: forcedCategory,
-      categoryOptions,
-    })
-
-    const finalCategory = forcedCategory
-      || normalizeCategory(draft.category, categoryOptions)
-      || normalizeCategory(defaultCategory, categoryOptions)
-      || categoryOptions[0]
-      || DEFAULT_AUTO_CATEGORY
-
-    const slug = await uniqueSlug(supabase, draft.slug)
-    const readingTime = Math.max(1, Math.round(draft.words / 200))
-
-    const imageUrl = cleanImageUrl((topic as any).image_url)
-    const coverAlt = str((topic as any).image_alt) || draft.coverAlt || altFromTopic(topic.topic)
-
-    const payload = {
-      title: draft.title,
-      slug,
-      excerpt: draft.excerpt,
-      content: draft.content,
-      cover_image_url: imageUrl,
-      cover_alt: coverAlt,
-      category: finalCategory,
-      tags: draft.tags,
-      status: 'published',
-      published_at: startedAt,
-      seo_title: draft.metaTitle,
-      seo_description: draft.metaDescription,
-      faq: draft.faq,
-      author: 'Sachin Moun',
-      reading_time: readingTime,
-      focus_keyword: topic.topic,
-      experience_notes: null,
-      target_reader: targetReader,
-      language: 'English',
-      outline: [],
-      facts: [],
-      facts_checked: true,
-      checklist: { auto_generated: true, image_source: imageUrl ? (str((topic as any).image_url).includes('/blog-images/') ? 'upload' : 'url') : 'placeholder' },
-      internal_links: [],
-      noindex: true,
-      updated_at: startedAt,
-    }
-
-    const { data: post, error: insertError } = await supabase
-      .from('blog_posts')
-      .insert(payload)
-      .select('id,title,slug')
-      .single()
-
-    if (insertError || !post) {
-      throw new Error(`Could not publish the post: ${insertError?.message || 'unknown error'}`)
-    }
-
-    await supabase
-      .from('blog_topics')
-      .update({
-        status: 'published',
-        post_id: post.id,
-        error: null,
-        published_at: startedAt,
-        updated_at: startedAt,
-      })
-      .eq('id', topic.id)
-
-    const imageNote = imageUrl ? `image: ${str((topic as any).image_url).includes('/blog-images/') ? 'uploaded' : 'url'}` : 'image: placeholder'
-    await writeRun(supabase, {
-      topic_id: topic.id,
-      topic: topic.topic,
-      status: 'success',
-      message: `Published (${finalCategory}, ${imageNote})`,
-      post_id: post.id,
-      post_title: post.title,
-      post_slug: post.slug,
-    })
-
-    await supabase
-      .from('blog_automation_settings')
-      .update({ last_run_at: startedAt, updated_at: startedAt })
-      .eq('id', 1)
-
-    return json({
-      ok: true,
-      data: {
-        topic: topic.topic,
-        title: post.title,
-        slug: post.slug,
-        link: `/blog/${post.slug}`,
-        category: finalCategory,
-        image: imageUrl || null,
-      },
-    })
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Auto Blog failed'
-
-    await supabase
-      .from('blog_topics')
-      .update({
-        status: 'failed',
-        error: message.slice(0, 500),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', topic.id)
-
-    await writeRun(supabase, {
-      topic_id: topic.id,
-      topic: topic.topic,
-      status: 'error',
-      message,
-    })
-
-    await supabase
-      .from('blog_automation_settings')
-      .update({ last_run_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-      .eq('id', 1)
-
-    return fail(message, 500)
-  } finally {
-    await releaseLock(supabase)
+    const message = err instanceof Error ? err.message : 'Auto-blog agent failed.'
+    console.error('[auto-blog] error:', message)
+    return bad(message)
   }
 })

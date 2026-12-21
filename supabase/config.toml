@@ -4,7 +4,7 @@ project_id = "qiwplbvrbhvgojtcckug"
 verify_jwt = true
 
 [functions.auto-blog]
-verify_jwt = false
+verify_jwt = true
 
 [functions.blogger-publish]
 verify_jwt = true

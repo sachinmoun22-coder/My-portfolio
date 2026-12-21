@@ -147,18 +147,62 @@ function invokeErrorMessage(error) {
   return message || 'Auto Blog request failed'
 }
 
-async function runAutoBlog() {
-  const { data, error } = await supabase.functions.invoke('auto-blog', { body: { force: true } })
+async function runAutoBlog(body = { action: 'run' }) {
+  const { data, error } = await supabase.functions.invoke('auto-blog', { body })
   if (error) {
     let message = ''
+    let payload = null
     try {
-      const payload = await error?.context?.json?.()
+      payload = await error?.context?.json?.()
       message = payload?.error || payload?.message || ''
     } catch { /* ignore unreadable error body */ }
-    throw new Error(invokeErrorMessage(message ? { ...error, message } : error))
+    if (!message) message = error?.message || 'Auto Blog request failed'
+    const err = new Error(message)
+    err.payload = payload
+    throw err
   }
-  if (!data || data.ok !== true) throw new Error(data?.error || 'Auto Blog request failed')
+  if (!data) throw new Error('Auto Blog request failed (empty response)')
+  if (data.ok !== true) {
+    const err = new Error(data?.error || data?.message || 'Auto Blog request failed')
+    err.payload = data
+    throw err
+  }
   return data
+}
+
+const DEFAULT_AGENT = {
+  enabled: false,
+  mode: 'review',
+  run_hour: 9,
+  categories: ['AI updates', 'Digital marketing', 'Vibe coding'],
+  language: 'English',
+  blogger_enabled: true,
+  blogger_mode: 'teaser',
+  blogger_draft: true,
+  use_serpapi: true,
+  serp_month: '',
+  serp_used: 0,
+  last_category_index: 0,
+  extra_instructions: ''
+}
+
+const STEP_LABELS = {
+  topic: 'Choosing topic...',
+  research: 'Researching with SerpApi...',
+  outline: 'Writing outline...',
+  section: 'Writing article sections...',
+  seo: 'Creating SEO fields...',
+  image: 'Finding image on Pixabay...',
+  save: 'Saving post...',
+}
+function stepLabel(step, state) {
+  if (step === 'section') {
+    const idx = Number(state?.section_index || 0)
+    const total = Array.isArray(state?.sections) ? state.sections.length : 0
+    if (total > 0) return `Writing section ${Math.min(idx + 1, total)} of ${total}...`
+    return 'Writing sections...'
+  }
+  return STEP_LABELS[step] || (step ? `Working: ${step}...` : 'Starting...')
 }
 
 function extForFile(file) {
@@ -230,15 +274,25 @@ function normalizePost(row) {
     cover_image_url: asText(row.cover_image_url),
     cover_alt: asText(row.cover_alt),
     content: asText(row.content),
+    content_html: asText(row.content_html),
     faq: cleanFaqItems(row.faq),
+    facts: Array.isArray(row.facts) ? row.facts : [],
     noindex: !!row.noindex,
     status: asText(row.status) || 'draft',
     published_at: row.published_at || '',
     created_at: row.created_at || null,
     updated_at: row.updated_at || null,
     author: asText(row.author) || 'Sachin Moun',
-    reading_time: Number(row.reading_time) || 1
+    reading_time: Number(row.reading_time) || 1,
+    auto_generated: !!row.auto_generated,
+    sources: Array.isArray(row.sources) ? row.sources : [],
+    image_credit: asText(row.image_credit),
   }
+}
+
+function countWords(value) {
+  const m = asText(value).trim().match(/\S+/g)
+  return m ? m.length : 0
 }
 
 function postSnapshot(form) {
@@ -368,6 +422,16 @@ export default function AutoBlog({ notify }) {
   const [drafts, setDrafts] = useState({})
   const imageInputs = useRef({})
 
+  const [agent, setAgent] = useState(DEFAULT_AGENT)
+  const [agentBase, setAgentBase] = useState(DEFAULT_AGENT)
+  const [agentRuns, setAgentRuns] = useState([])
+  const [agentBusy, setAgentBusy] = useState('')
+  const [agentMsg, setAgentMsg] = useState('')
+  const [agentMsgType, setAgentMsgType] = useState('ok')
+  const [runProgress, setRunProgress] = useState({ active: false, step: '', message: '', log: [], percent: 0, runId: null })
+  const [newCategoryName, setNewCategoryName] = useState('')
+  const runAbortRef = useRef(false)
+
   const [posts, setPosts] = useState([])
   const [postsLoading, setPostsLoading] = useState(true)
   const [postQuery, setPostQuery] = useState('')
@@ -392,18 +456,22 @@ export default function AutoBlog({ notify }) {
     setError('')
     setConfirmTopic(null)
     try {
-      const [contentRes, settingsRes, topicsRes, runsRes, categoriesRes] = await Promise.all([
+      const [contentRes, settingsRes, topicsRes, runsRes, categoriesRes, agentRes, agentRunsRes] = await Promise.all([
         supabase.from('site_content').select('key,value').in('key', IDENTITY_KEYS),
         supabase.from('blog_automation_settings').select('*').eq('id', 1).maybeSingle(),
         supabase.from('blog_topics').select('*').order('created_at', { ascending: false }).limit(100),
         supabase.from('blog_runs').select('*').order('created_at', { ascending: false }).limit(20),
-        supabase.from('blog_categories').select('name').order('name', { ascending: true })
+        supabase.from('blog_categories').select('name').order('name', { ascending: true }),
+        supabase.from('auto_blog_settings').select('*').eq('id', 1).maybeSingle(),
+        supabase.from('auto_blog_runs').select('id,started_at,finished_at,status,step,state,topic,post_id,serp_used,image_credit,message,retries').order('started_at', { ascending: false }).limit(20)
       ])
       if (contentRes.error) throw contentRes.error
       if (settingsRes.error) throw settingsRes.error
       if (topicsRes.error) throw topicsRes.error
       if (runsRes.error) throw runsRes.error
       if (categoriesRes.error && !/does not exist|relation/i.test(categoriesRes.error.message || '')) throw categoriesRes.error
+      if (agentRes.error && !/does not exist|relation|schema cache/i.test(agentRes.error.message || '')) throw agentRes.error
+      if (agentRunsRes.error && !/does not exist|relation|schema cache/i.test(agentRunsRes.error.message || '')) throw agentRunsRes.error
 
       const map = Object.fromEntries((contentRes.data || []).map(row => [row.key, row.value || '']))
       const nextIdentity = { ...DEFAULT_IDENTITY, ...map }
@@ -439,10 +507,28 @@ export default function AutoBlog({ notify }) {
       setTopics(topicsRes.data || [])
       setRuns(runsRes.data || [])
       setCategories(mergeCategories(categoriesRes.data || []))
+
+      if (agentRes.data) {
+        const a = agentRes.data
+        const cats = Array.isArray(a.categories) ? a.categories.map(v => String(v || '').trim()).filter(Boolean) : DEFAULT_AGENT.categories
+        const nextAgent = {
+          ...DEFAULT_AGENT,
+          ...a,
+          categories: cats.length ? cats : DEFAULT_AGENT.categories,
+          run_hour: Number.isFinite(Number(a.run_hour)) ? Number(a.run_hour) : 9,
+          serp_used: Number(a.serp_used || 0),
+        }
+        setAgent(nextAgent)
+        setAgentBase(nextAgent)
+      } else {
+        setAgent(DEFAULT_AGENT)
+        setAgentBase(DEFAULT_AGENT)
+      }
+      setAgentRuns(agentRunsRes.data || [])
     } catch (err) {
       console.error('Auto Blog load failed:', err)
-      const message = /does not exist|relation|column/i.test(err.message || '')
-        ? 'Auto Blog DB is not up to date. Run supabase-auto-blog-v2.sql in the Supabase SQL Editor (after setup.sql).'
+      const message = /does not exist|relation|column|schema cache/i.test(err.message || '')
+        ? 'Auto Blog DB is not up to date. Run supabase-auto-blog-agent.sql in the Supabase SQL Editor.'
         : err.message || 'Could not load Auto Blog data.'
       setError(message)
     } finally {
@@ -502,6 +588,26 @@ export default function AutoBlog({ notify }) {
     published: topics.filter(row => row.status === 'published').length,
     failed: topics.filter(row => row.status === 'failed').length
   }), [topics])
+
+  const agentDirty = useMemo(() => JSON.stringify({
+    enabled: !!agent.enabled, mode: agent.mode, run_hour: Number(agent.run_hour), categories: agent.categories || [], language: agent.language,
+    blogger_enabled: !!agent.blogger_enabled, blogger_mode: agent.blogger_mode, blogger_draft: !!agent.blogger_draft,
+    use_serpapi: !!agent.use_serpapi, extra_instructions: agent.extra_instructions || ''
+  }) !== JSON.stringify({
+    enabled: !!agentBase.enabled, mode: agentBase.mode, run_hour: Number(agentBase.run_hour), categories: agentBase.categories || [], language: agentBase.language,
+    blogger_enabled: !!agentBase.blogger_enabled, blogger_mode: agentBase.blogger_mode, blogger_draft: !!agentBase.blogger_draft,
+    use_serpapi: !!agentBase.use_serpapi, extra_instructions: agentBase.extra_instructions || ''
+  }), [agent, agentBase])
+
+  const pendingAgentPosts = useMemo(() => {
+    return posts.filter(p => p.auto_generated && p.status === 'draft')
+  }, [posts])
+
+  const autoRunMap = useMemo(() => {
+    const m = new Map()
+    for (const r of agentRuns) { if (r.post_id) m.set(r.post_id, r) }
+    return m
+  }, [agentRuns])
 
   const setSetting = (key, value) => setSettings(current => ({ ...current, [key]: value }))
 
@@ -625,16 +731,138 @@ export default function AutoBlog({ notify }) {
     notify('Category created')
   }
 
-  const startRun = async () => {
-    setBusy('run')
+  const setAgentField = (key, value) => setAgent(current => ({ ...current, [key]: value }))
+
+  const saveAgentSettings = async () => {
+    setAgentBusy('save')
     try {
-      const result = await runAutoBlog()
-      notify(result.message || 'Auto Blog run finished')
-      await Promise.all([load(false), loadPosts(false)])
+      const payload = {
+        id: 1,
+        enabled: !!agent.enabled,
+        mode: agent.mode === 'auto' ? 'auto' : 'review',
+        run_hour: Math.min(23, Math.max(0, Number(agent.run_hour) || 9)),
+        categories: (agent.categories || []).map(v => String(v || '').trim()).filter(Boolean),
+        language: (agent.language || 'English').trim() || 'English',
+        blogger_enabled: !!agent.blogger_enabled,
+        blogger_mode: agent.blogger_mode === 'full' ? 'full' : 'teaser',
+        blogger_draft: !!agent.blogger_draft,
+        use_serpapi: !!agent.use_serpapi,
+        extra_instructions: (agent.extra_instructions || '').trim() || null,
+        updated_at: new Date().toISOString(),
+      }
+      if (!payload.categories.length) { notify('Add at least 1 category.', 'error'); return }
+      const { error } = await supabase.from('auto_blog_settings').upsert(payload, { onConflict: 'id' })
+      if (error) throw error
+      setAgent(payload)
+      setAgentBase(payload)
+      notify('Auto-blog agent settings saved')
     } catch (err) {
-      notify(err.message || 'Run failed', 'error')
+      notify(err.message || 'Could not save agent settings', 'error')
     } finally {
-      setBusy('')
+      setAgentBusy('')
+    }
+  }
+
+  const addAgentCategory = () => {
+    const name = newCategoryName.trim()
+    if (!name) return
+    if (agent.categories.some(c => c.toLowerCase() === name.toLowerCase())) { setNewCategoryName(''); return }
+    setAgent(c => ({ ...c, categories: [...(c.categories || []), name] }))
+    setNewCategoryName('')
+  }
+  const removeAgentCategory = (name) => {
+    setAgent(c => ({ ...c, categories: (c.categories || []).filter(x => x !== name) }))
+  }
+
+  const runAgentAction = async (action) => {
+    setAgentBusy(action)
+    setAgentMsg('')
+    try {
+      const data = await runAutoBlog({ action })
+      const msg = data?.message || (action === 'status' ? 'Status loaded.' : 'Done.')
+      setAgentMsg(msg)
+      setAgentMsgType('ok')
+      notify(msg)
+      if (data?.settings) {
+        const s = data.settings
+        setAgent(current => ({ ...current, ...s, categories: Array.isArray(s.categories) ? s.categories : current.categories }))
+      }
+      await Promise.all([load(false), loadPosts(false)])
+      return data
+    } catch (err) {
+      const msg = err.message || 'Action failed'
+      setAgentMsg(msg)
+      setAgentMsgType('error')
+      notify(msg, 'error')
+      return null
+    } finally {
+      setAgentBusy('')
+    }
+  }
+
+  const startRun = async () => {
+    runAbortRef.current = false
+    setAgentBusy('run')
+    setRunProgress({ active: true, step: 'starting', message: 'Starting agent...', log: ['Starting agent...'], percent: 5, runId: null })
+    try {
+      for (let i = 0; i < 60; i++) {
+        if (runAbortRef.current) break
+        let data
+        try {
+          data = await runAutoBlog({ action: 'run' })
+        } catch (e) {
+          const p = e.payload || {}
+          if ((p.will_retry || p.rate_limited) && p.status === 'pending') {
+            data = p
+          } else {
+            throw e
+          }
+        }
+        const step = data?.step || ''
+        const state = data?.state || data?.settings?.state || {}
+        const serverMsg = data?.message || ''
+        const label = stepLabel(step, state)
+        const total = Array.isArray(state?.sections) ? state.sections.length : 0
+        const idx = Number(state?.section_index || 0)
+        let percent = 10
+        if (step === 'topic') percent = 10
+        else if (step === 'research') percent = 20
+        else if (step === 'outline') percent = 30
+        else if (step === 'section') percent = 30 + Math.round((total ? (idx / Math.max(total,1)) : 0) * 45)
+        else if (step === 'seo') percent = 80
+        else if (step === 'image') percent = 90
+        else if (step === 'save') percent = 98
+        const status = String(data?.status || '')
+        if (['done', 'needs_approval', 'failed'].includes(status)) percent = 100
+        const logLine = serverMsg || label
+        setRunProgress(prev => ({
+          active: !['done', 'needs_approval', 'failed', 'skipped'].includes(status) && !data?.skipped,
+          step,
+          message: serverMsg || label,
+          log: [...prev.log, logLine].slice(-16),
+          percent,
+          runId: data?.run_id || prev.runId
+        }))
+        setAgentMsg(serverMsg || label)
+        setAgentMsgType(status === 'failed' ? 'error' : 'ok')
+        await Promise.all([load(false), loadPosts(false)])
+
+        if (data?.skipped || ['done', 'needs_approval', 'failed'].includes(status)) {
+          notify(serverMsg || `Run finished: ${status || data?.skipped || 'done'}`, status === 'failed' ? 'error' : 'success')
+          break
+        }
+        // wait before next step (and longer for rate limit)
+        await new Promise(r => setTimeout(r, data?.rate_limited ? 30000 : 1500))
+      }
+    } catch (err) {
+      const msg = err.message || 'Run failed'
+      setRunProgress(prev => ({ ...prev, active: false, message: msg, log: [...prev.log, `Error: ${msg}`].slice(-16) }))
+      setAgentMsg(msg)
+      setAgentMsgType('error')
+      notify(msg, 'error')
+    } finally {
+      setAgentBusy('')
+      setRunProgress(prev => ({ ...prev, active: false }))
     }
   }
 
@@ -665,6 +893,43 @@ export default function AutoBlog({ notify }) {
       notify(err.message || 'Could not remove topic', 'error')
     } finally {
       setBusy('')
+    }
+  }
+
+  const approveAgentPost = async (post) => {
+    setAgentBusy(`approve-${post.id}`)
+    try {
+      const { error } = await supabase.from('blog_posts').update({
+        status: 'published',
+        published_at: new Date().toISOString(),
+        noindex: false,
+        updated_at: new Date().toISOString(),
+      }).eq('id', post.id)
+      if (error) throw error
+      // mark latest run for this post as done if it was needs_approval
+      await supabase.from('auto_blog_runs').update({ status: 'done', message: 'Approved by admin.', finished_at: new Date().toISOString() }).eq('post_id', post.id).eq('status', 'needs_approval')
+      notify('Post approved and published')
+      await Promise.all([loadPosts(false), load(false)])
+    } catch (err) {
+      notify(err.message || 'Could not approve post', 'error')
+    } finally {
+      setAgentBusy('')
+    }
+  }
+
+  const rejectAgentPost = async (post) => {
+    if (!window.confirm(`Delete AI draft "${post.title || post.slug}"? This cannot be undone.`)) return
+    setAgentBusy(`reject-${post.id}`)
+    try {
+      await supabase.from('auto_blog_runs').update({ status: 'failed', message: 'Rejected by admin (draft deleted).', finished_at: new Date().toISOString() }).eq('post_id', post.id).in('status', ['needs_approval', 'done', 'pending', 'running'])
+      const { error } = await supabase.from('blog_posts').delete().eq('id', post.id)
+      if (error) throw error
+      notify('AI draft deleted')
+      await Promise.all([loadPosts(false), load(false)])
+    } catch (err) {
+      notify(err.message || 'Could not delete draft', 'error')
+    } finally {
+      setAgentBusy('')
     }
   }
   const closeConfirm = () => { if (busy !== 'delete') setConfirmTopic(null) }
@@ -1067,13 +1332,13 @@ export default function AutoBlog({ notify }) {
           <p className="page-subtitle">Publish AI-written posts on a schedule. Review everything in the Posts editor.</p>
         </div>
         <div className="auto-blog-head-actions">
-          <button type="button" className="button ghost" onClick={() => { load(false); loadPosts(false) }} disabled={!!busy}>
+          <button type="button" className="button ghost" onClick={() => { load(false); loadPosts(false) }} disabled={!!busy || !!agentBusy}>
             <RefreshCw className={`icon-16${busy ? '' : ''}`} aria-hidden="true"/>
             <span>Refresh</span>
           </button>
-          <button type="button" className="button" onClick={startRun} disabled={!!busy}>
-            {busy === 'run' ? <span className="btn-spinner" aria-hidden="true"/> : <Play className="icon-16" aria-hidden="true"/>}
-            <span>{busy === 'run' ? 'Running...' : 'Run now'}</span>
+          <button type="button" className="button" onClick={startRun} disabled={!!busy || !!agentBusy}>
+            {agentBusy === 'run' ? <span className="btn-spinner" aria-hidden="true"/> : <Play className="icon-16" aria-hidden="true"/>}
+            <span>{agentBusy === 'run' ? 'Running...' : 'Run now'}</span>
           </button>
         </div>
       </div>
@@ -1099,54 +1364,107 @@ export default function AutoBlog({ notify }) {
           <StickyActions visible={identityDirty} pulseKey={identityTick} onReset={() => setIdentity(identityBase)} onSave={saveIdentity} saving={busy === 'identity'} label="Save blog identity"/>
         </FormCard>
 
-        <FormCard title="Automation" description="Control when Auto Blog publishes the next queued topic.">
+        <FormCard title="AI Auto-Blog Agent" description="Daily agent: SerpApi research -> Groq writing -> Pixabay image -> Supabase Storage -> blog post.">
           <div className="auto-blog-status">
-            <div><span>Status</span><strong>{settings.enabled ? 'ON' : 'OFF'}</strong></div>
-            <div><span>Next run</span><strong>{nextRun || 'Disabled'}</strong></div>
-            <div><span>Last run</span><strong>{formatDateTime(settings.last_run_at)}</strong></div>
+            <div><span>Agent</span><strong>{agent.enabled ? 'ON' : 'OFF'}</strong></div>
+            <div><span>Mode</span><strong>{agent.mode === 'auto' ? 'Auto publish' : 'Review first'}</strong></div>
+            <div><span>SerpApi</span><strong>{Number(agent.serp_used || 0)} / 250 this month</strong></div>
           </div>
           <div className="auto-blog-settings">
             <label className="toggle">
-              <input type="checkbox" checked={!!settings.enabled} onChange={e => setSetting('enabled', e.target.checked)}/>
+              <input type="checkbox" checked={!!agent.enabled} onChange={e => setAgentField('enabled', e.target.checked)}/>
               <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
-              <span className="toggle-label">Auto publish is {settings.enabled ? 'on' : 'off'}</span>
+              <span className="toggle-label">Agent is {agent.enabled ? 'enabled' : 'disabled'}</span>
             </label>
-            <Field label="Schedule mode" htmlFor="auto-blog-mode" hint="Exact mode publishes a queued topic only when its date/time is due (IST).">
-              <Select id="auto-blog-mode" value={mode} onChange={e => setSetting('schedule_mode', e.target.value)}>
-                {SCHEDULE_MODES.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+
+            <Field label="Mode" htmlFor="agent-mode" hint="Review mode saves a draft for you. Auto mode publishes only if hard checks pass.">
+              <Select id="agent-mode" value={agent.mode} onChange={e => setAgentField('mode', e.target.value)}>
+                <option value="review">Review before publishing (recommended)</option>
+                <option value="auto">Fully automatic</option>
               </Select>
             </Field>
-            {mode === 'interval' && (
-              <Field label="Publish interval" htmlFor="auto-blog-interval">
-                <Select id="auto-blog-interval" value={String(settings.interval_hours || 24)} onChange={e => setSetting('interval_hours', Number(e.target.value))}>
-                  {INTERVALS.map(hours => <option key={hours} value={hours}>Every {hours} hours</option>)}
+            {agent.mode === 'auto' && <p className="field-warn">Fully automatic: post will publish only if checks pass (700+ words, 3+ H2, image, unique). Facts are not human-checked.</p>}
+
+            <FormGrid>
+              <Field label="Run time (India hour)" htmlFor="agent-hour" hint="Agent starts after this hour (IST) once per day.">
+                <Select id="agent-hour" value={String(agent.run_hour)} onChange={e => setAgentField('run_hour', Number(e.target.value))}>
+                  {Array.from({ length: 24 }, (_, i) => <option key={i} value={i}>{String(i).padStart(2, '0')}:00 IST</option>)}
                 </Select>
               </Field>
-            )}
-            {mode === 'daily' && (
-              <FormGrid>
-                <Field label="Daily time (IST)" htmlFor="auto-blog-daily-time"><Input id="auto-blog-daily-time" type="time" value={settings.daily_time || ''} onChange={e => setSetting('daily_time', e.target.value)}/></Field>
-                <Field label="Start date (IST)" htmlFor="auto-blog-daily-start"><Input id="auto-blog-daily-start" type="date" value={settings.daily_start_date || ''} onChange={e => setSetting('daily_start_date', e.target.value)}/></Field>
-              </FormGrid>
-            )}
-            <Field label="Default category" htmlFor="auto-blog-default-category" hint="Used when a topic is set to “Use default”, or as fallback for AI choice.">
-              <div className="auto-inline-row">
-                <Select id="auto-blog-default-category" value={settings.default_category || ''} onChange={e => { if (e.target.value === '__new__') { askNewCategory(v => setSetting('default_category', v)); return } setSetting('default_category', e.target.value) }}>
-                  <option value="">No default (AI will pick)</option>
-                  {categories.map(name => <option key={name} value={name}>{name}</option>)}
-                  <option value="__new__">+ New category…</option>
+              <Field label="Language" htmlFor="agent-lang">
+                <Select id="agent-lang" value={agent.language || 'English'} onChange={e => setAgentField('language', e.target.value)}>
+                  <option value="English">English</option>
+                  <option value="Hinglish">Hinglish</option>
+                  <option value="Hindi">Hindi</option>
                 </Select>
+              </Field>
+            </FormGrid>
+
+            <Field label="Categories (rotation)" hint="Agent picks the next category each run.">
+              <div className="auto-chip-wrap">
+                {(agent.categories || []).map(cat => (
+                  <span key={cat} className="auto-chip">
+                    <span>{cat}</span>
+                    <button type="button" className="auto-chip-x" aria-label={`Remove ${cat}`} onClick={() => removeAgentCategory(cat)} disabled={(agent.categories || []).length <= 1}>×</button>
+                  </span>
+                ))}
+              </div>
+              <div className="auto-inline-row" style={{ marginTop: 8 }}>
+                <Input value={newCategoryName} onChange={e => setNewCategoryName(e.target.value)} placeholder="Add category (e.g. AI tools)" onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addAgentCategory() } }} />
+                <button type="button" className="button ghost" onClick={addAgentCategory}>Add</button>
               </div>
             </Field>
-            <div className="auto-blog-save-row">
-              <button type="button" className="button" onClick={saveSettings} disabled={busy === 'settings' || !settingsDirty}>
-                {busy === 'settings' && <span className="btn-spinner" aria-hidden="true"/>}
-                <span>{busy === 'settings' ? 'Saving...' : 'Save settings'}</span>
-              </button>
-              {settingsDirty && <span className="muted small">Unsaved changes</span>}
+
+            <Field label="Extra instructions for the writer" htmlFor="agent-extra" hint="Optional. Example: keep tone friendly, focus on India examples.">
+              <Textarea id="agent-extra" rows={3} value={agent.extra_instructions || ''} onChange={e => setAgentField('extra_instructions', e.target.value)} placeholder="Optional extra writing instructions..." />
+            </Field>
+
+            <div className="auto-agent-options">
+              <label className="toggle">
+                <input type="checkbox" checked={!!agent.blogger_enabled} onChange={e => setAgentField('blogger_enabled', e.target.checked)}/>
+                <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
+                <span className="toggle-label">Send to Blogger</span>
+              </label>
+              <div className="auto-agent-subopts">
+                <Field label="Blogger post type" htmlFor="agent-blogger-mode">
+                  <Select id="agent-blogger-mode" value={agent.blogger_mode} onChange={e => setAgentField('blogger_mode', e.target.value)} disabled={!agent.blogger_enabled}>
+                    <option value="teaser">Short version (teaser)</option>
+                    <option value="full">Full post</option>
+                  </Select>
+                </Field>
+                <label className="toggle">
+                  <input type="checkbox" checked={!!agent.blogger_draft} onChange={e => setAgentField('blogger_draft', e.target.checked)} disabled={!agent.blogger_enabled}/>
+                  <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
+                  <span className="toggle-label">Send as draft on Blogger</span>
+                </label>
+              </div>
             </div>
+
+            <div className="auto-blog-save-row">
+              <button type="button" className="button" onClick={saveAgentSettings} disabled={agentBusy === 'save' || !agentDirty}>
+                {agentBusy === 'save' && <span className="btn-spinner" aria-hidden="true"/>}
+                <span>{agentBusy === 'save' ? 'Saving...' : 'Save agent settings'}</span>
+              </button>
+              {agentDirty && <span className="muted small">Unsaved changes</span>}
+              <span className="muted small" style={{ marginLeft: 'auto' }}>SerpApi used: {Number(agent.serp_used || 0)} of 250 this month</span>
+            </div>
+
+            <div className="auto-agent-test-row">
+              <button type="button" className="button ghost" onClick={() => runAgentAction('test_serp')} disabled={!!agentBusy}>
+                {agentBusy === 'test_serp' ? <span className="btn-spinner" aria-hidden="true"/> : <Search className="icon-16" aria-hidden="true"/>}
+                <span>Test SerpApi</span>
+              </button>
+              <button type="button" className="button ghost" onClick={() => runAgentAction('test_pixabay')} disabled={!!agentBusy}>
+                {agentBusy === 'test_pixabay' ? <span className="btn-spinner" aria-hidden="true"/> : <Eye className="icon-16" aria-hidden="true"/>}
+                <span>Test Pixabay</span>
+              </button>
+              <button type="button" className="button ghost" onClick={() => runAgentAction('status')} disabled={!!agentBusy}>
+                {agentBusy === 'status' ? <span className="btn-spinner" aria-hidden="true"/> : <RefreshCw className="icon-16" aria-hidden="true"/>}
+                <span>Refresh status</span>
+              </button>
+            </div>
+            {agentMsg && <p className={`auto-agent-msg ${agentMsgType === 'error' ? 'error' : 'ok'}`} role="status">{agentMsg}</p>}
           </div>
-          <p className="settings-note">Auto posts are published with <code>noindex</code> by default. Open a post in the editor to review it and turn indexing on when ready.</p>
         </FormCard>
       </div>
 
@@ -1292,7 +1610,112 @@ export default function AutoBlog({ notify }) {
         )}
       </FormCard>
 
-      <FormCard title="Run log" description="Latest automation runs.">
+      {(runProgress.log.length > 0 || runProgress.active) && (
+        <FormCard title="Agent run progress" description="Live step-by-step status from the auto-blog function.">
+          <div className="auto-run-progress">
+            <div className="auto-run-progress-top">
+              <strong>{runProgress.message || 'Running...'}</strong>
+              <span className="muted small">{runProgress.percent}%</span>
+            </div>
+            <div className="auto-progress-track" aria-hidden="true">
+              <div className="auto-progress-fill" style={{ width: `${Math.max(5, runProgress.percent)}%` }} />
+            </div>
+            <div className="auto-run-log" aria-live="polite">
+              {runProgress.log.map((line, i) => <div key={`${i}-${line}`} className="auto-run-log-line">{line}</div>)}
+            </div>
+          </div>
+        </FormCard>
+      )}
+
+      <FormCard title="Needs your approval" description="AI-generated drafts waiting for human review." actions={<span className="muted small">{pendingAgentPosts.length} pending</span>}>
+        {pendingAgentPosts.length === 0 ? (
+          <EmptyState icon="file" title="No pending AI drafts" description="When the agent runs in Review mode, drafts will appear here." />
+        ) : (
+          <div className="auto-approval-list">
+            {pendingAgentPosts.map(post => {
+              const run = autoRunMap.get(post.id)
+              const sources = Array.isArray(post.sources) ? post.sources : []
+              const facts = Array.isArray(post.facts) ? post.facts : []
+              return (
+                <div key={post.id} className="auto-approval-card">
+                  {post.cover_image_url ? <img src={post.cover_image_url} alt={post.cover_alt || post.title} className="auto-approval-cover" loading="lazy" /> : <div className="auto-approval-cover placeholder">No image</div>}
+                  <div className="auto-approval-body">
+                    <div className="auto-approval-title-row">
+                      <strong>{post.title || '(untitled draft)'}</strong>
+                      <span className="auto-ai-badge">AI generated, not human checked</span>
+                    </div>
+                    <p className="muted small">{post.excerpt || 'No excerpt yet.'}</p>
+                    <div className="auto-approval-meta">
+                      <span>{post.reading_time ? `${post.reading_time} min read` : ''}</span>
+                      <span>{countWords(post.content || '')} words</span>
+                      <span>{sources.length} sources</span>
+                      <span>{facts.length} facts</span>
+                      {run?.serp_used ? <span>SerpApi used</span> : <span>No SerpApi</span>}
+                    </div>
+                    {sources.length > 0 && (
+                      <div className="auto-approval-sources">
+                        <span className="muted small">Sources:</span>
+                        {sources.slice(0, 3).map((s, i) => <a key={i} href={s.link} target="_blank" rel="noreferrer" className="auto-source-link">{s.source || s.title || 'Source'}</a>)}
+                      </div>
+                    )}
+                    {facts.length > 0 && (
+                      <details className="auto-facts-details">
+                        <summary>Facts to check ({facts.length})</summary>
+                        <ul>{facts.slice(0, 8).map((f, i) => <li key={i}>{typeof f === 'string' ? f : (f?.text || JSON.stringify(f))}</li>)}</ul>
+                      </details>
+                    )}
+                    <div className="auto-approval-actions">
+                      <button type="button" className="button ghost small" onClick={() => openEditor(post)}><Pencil className="icon-14" aria-hidden="true"/> Open in editor</button>
+                      <button type="button" className="button small" onClick={() => approveAgentPost(post)} disabled={!!agentBusy}><Check className="icon-14" aria-hidden="true"/> Approve</button>
+                      <button type="button" className="button ghost danger small" onClick={() => rejectAgentPost(post)} disabled={!!agentBusy}><Trash2 className="icon-14" aria-hidden="true"/> Reject</button>
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </FormCard>
+
+      <FormCard title="Agent run history" description="Latest auto-blog agent runs (step machine).">
+        {agentRuns.length === 0 ? (
+          <EmptyState icon="file" title="No agent runs yet" description="Run now or wait for cron tick."/>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Topic</th>
+                  <th>Status</th>
+                  <th>Step</th>
+                  <th>SerpApi</th>
+                  <th>Post</th>
+                  <th>Message</th>
+                </tr>
+              </thead>
+              <tbody>
+                {agentRuns.map(run => {
+                  const linkedPost = posts.find(p => p.id === run.post_id)
+                  return (
+                    <tr key={run.id}>
+                      <td>{formatDateTime(run.started_at)}</td>
+                      <td className="auto-topic-cell"><strong>{run.topic || '—'}</strong></td>
+                      <td><span className={`status-pill ${run.status === 'done' ? 'success' : run.status === 'failed' ? 'danger' : run.status === 'needs_approval' ? 'warning' : ''}`}>{run.status}</span></td>
+                      <td>{run.step || '—'}</td>
+                      <td>{run.serp_used ? 'Yes' : 'No'}</td>
+                      <td>{linkedPost ? <button type="button" className="button ghost small" onClick={() => openEditor(linkedPost)}>Open</button> : (run.post_id ? 'Saved' : '—')}</td>
+                      <td className="auto-topic-error">{run.message || '—'}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </FormCard>
+
+      <FormCard title="Run log (legacy queue)" description="Latest old queue automation runs.">
         {runs.length === 0 ? (
           <EmptyState icon="file" title="No runs yet" description="Use Run now, or wait for the scheduler after it is enabled."/>
         ) : (
@@ -1352,7 +1775,8 @@ export default function AutoBlog({ notify }) {
                   <div className="auto-post-card-body">
                     <div className="auto-post-card-top">
                       <span className={`status-pill ${post.status === 'published' ? 'success' : post.status === 'draft' ? 'warning' : post.status === 'archived' ? 'muted' : 'info'}`}>{post.status}</span>
-                      <span className={`status-pill ${post.noindex ? 'muted' : 'info'}`}>{post.noindex ? 'Auto' : 'Manual'}</span>
+                      {post.auto_generated && <span className="auto-ai-badge">AI generated</span>}
+                      <span className={`status-pill ${post.noindex ? 'muted' : 'info'}`}>{post.noindex ? 'noindex' : 'index'}</span>
                     </div>
                     <h3 className="auto-post-card-title">{post.title || '(Untitled)'}</h3>
                     <p className="auto-post-card-meta">
@@ -1419,7 +1843,10 @@ export default function AutoBlog({ notify }) {
               <div>
                 <p className="eyebrow">Edit post</p>
                 <h2 className="auto-editor-title">{editor.title || 'Untitled post'}</h2>
-                <p className="muted small">{editorDirty ? 'Unsaved changes' : 'All changes saved'}{editor.updated_at ? ` · Updated ${relativeTime(editor.updated_at)}` : ''}</p>
+                <p className="muted small">
+                  {editorDirty ? 'Unsaved changes' : 'All changes saved'}{editor.updated_at ? ` · Updated ${relativeTime(editor.updated_at)}` : ''}
+                  {editor.auto_generated && <span className="auto-ai-badge" style={{marginLeft:8}}>AI generated, not human checked</span>}
+                </p>
               </div>
               <div className="auto-editor-head-actions">
                 <button type="button" className="button ghost small" onClick={fixAllMissing} disabled={!!editorBusy}>
