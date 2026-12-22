@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertTriangle, ExternalLink, Eye, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Unlock, Upload, X } from 'lucide-react'
+import { Check, AlertTriangle, ExternalLink, Eye, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Unlock, Upload, X } from 'lucide-react'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { supabase } from '../supabase'
