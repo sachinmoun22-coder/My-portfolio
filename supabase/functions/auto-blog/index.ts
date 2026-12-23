@@ -7,9 +7,12 @@ const corsHeaders = {
 }
 
 const IST_TZ = 'Asia/Kolkata'
+const IST_OFFSET_MIN = 330
 const MAX_RETRIES = 3
 const DEFAULT_CATEGORIES = ['AI updates', 'Digital marketing', 'Vibe coding']
 const SITE_FALLBACK = 'https://sachin-moun.vercel.app'
+const SLOT_TARGETS = ['portfolio', 'blogger', 'both'] as const
+const SLOT_STATUSES = ['planned', 'preparing', 'needs_approval', 'ready', 'published', 'failed', 'skipped'] as const
 const DEFAULT_MODELS: Record<string, string> = {
   openai: 'gpt-4o-mini',
   groq: 'llama-3.3-70b-versatile',
@@ -314,6 +317,50 @@ function istParts(date = new Date()): { year: string; month: string; day: string
 function istDateKey(d = new Date()): string { const p = istParts(d); return `${p.year}-${p.month}-${p.day}` }
 function istHour(d = new Date()): number { return Number(istParts(d).hour) }
 function monthKey(d = new Date()): string { const p = istParts(d); return `${p.year}-${p.month}` }
+function istDateTimeToUtcIso(dateStr: string, hhmm: string): string {
+  const [y, m, d] = str(dateStr).split('-').map(Number)
+  const [hh, mm] = str(hhmm).split(':').map(Number)
+  const utcMs = Date.UTC(y, (m || 1) - 1, d || 1, (hh || 0), (mm || 0), 0) - (IST_OFFSET_MIN * 60 * 1000)
+  return new Date(utcMs).toISOString()
+}
+function addDaysDateKey(dateStr: string, days: number): string {
+  const [y, m, d] = str(dateStr).split('-').map(Number)
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days, 12, 0, 0))
+  return dt.toISOString().slice(0, 10)
+}
+function dateDiffDays(a: string, b: string): number {
+  const [ay, am, ad] = a.split('-').map(Number)
+  const [by, bm, bd] = b.split('-').map(Number)
+  return Math.round((Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd)) / 86400000)
+}
+function normalizePattern(raw: unknown): string[] {
+  let arr: unknown[] = []
+  if (Array.isArray(raw)) arr = raw
+  else if (typeof raw === 'string') { try { const p = JSON.parse(raw); if (Array.isArray(p)) arr = p } catch { arr = raw.split(',') } }
+  const out = arr.map((x) => str(x).toLowerCase()).filter((x): x is string => (SLOT_TARGETS as readonly string[]).includes(x))
+  return out.length ? out : ['portfolio', 'blogger']
+}
+function pickPatternTarget(pattern: string[], startDate: string, slotDate: string): 'portfolio' | 'blogger' | 'both' {
+  const safe = pattern.length ? pattern : ['portfolio', 'blogger']
+  const diff = dateDiffDays(slotDate, startDate)
+  const idx = ((diff % safe.length) + safe.length) % safe.length
+  return (safe[idx] as any) || 'portfolio'
+}
+function normalizeTarget(v: unknown): 'portfolio' | 'blogger' | 'both' {
+  const t = str(v).toLowerCase()
+  return (SLOT_TARGETS as readonly string[]).includes(t) ? (t as any) : 'portfolio'
+}
+function normalizeSlotStatus(v: unknown): string {
+  const s = str(v).toLowerCase()
+  return (SLOT_STATUSES as readonly string[]).includes(s as any) ? s : 'planned'
+}
+function isMissingTableError(err: unknown): boolean {
+  const msg = str((err as any)?.message || err).toLowerCase()
+  return msg.includes('does not exist') || msg.includes('relation') || msg.includes('schema cache') || msg.includes('could not find')
+}
+function siteUrl(): string {
+  return (str(Deno.env.get('SITE_URL')) || SITE_FALLBACK).replace(/\/+$/, '')
+}
 
 function slugify(value: unknown): string {
   return str(value).toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 80)
@@ -441,6 +488,12 @@ type Settings = {
   extra_instructions: string | null
   image_style: 'illustration' | 'photo' | 'any'
   allow_people: boolean
+  start_date: string
+  publish_time: string
+  interval_days: number
+  pattern: string[]
+  lead_hours: number
+  paused: boolean
 }
 
 type RunRow = {
@@ -455,6 +508,21 @@ type RunRow = {
   message: string | null
   retries: number
   started_at: string
+  locked_until?: string | null
+  slot_id?: string | null
+}
+
+type SlotRow = {
+  id: string
+  slot_date: string
+  scheduled_at: string | null
+  target: 'portfolio' | 'blogger' | 'both'
+  category: string | null
+  custom_topic: string | null
+  status: string
+  run_id: string | null
+  post_id: string | null
+  message: string | null
 }
 
 function normalizeSettings(row: any): Settings {
@@ -470,6 +538,9 @@ function normalizeSettings(row: any): Settings {
   if (!cats.length) cats = DEFAULT_CATEGORIES
   const mode = row?.mode === 'auto' ? 'auto' : 'review'
   const imageStyle = ['illustration', 'photo', 'any'].includes(str(row?.image_style)) ? str(row?.image_style) as 'illustration' | 'photo' | 'any' : 'illustration'
+  const pattern = normalizePattern(row?.pattern)
+  const startDate = str(row?.start_date) || istDateKey(new Date())
+  const publishTime = /^([01]\d|2[0-3]):([0-5]\d)$/.test(str(row?.publish_time)) ? str(row?.publish_time) : '09:00'
   return {
     id: 1,
     enabled: !!row?.enabled,
@@ -487,6 +558,12 @@ function normalizeSettings(row: any): Settings {
     extra_instructions: str(row?.extra_instructions) || null,
     image_style: imageStyle,
     allow_people: row?.allow_people === true,
+    start_date: startDate,
+    publish_time: publishTime,
+    interval_days: Math.max(1, Math.min(30, asInt(row?.interval_days, 1))),
+    pattern,
+    lead_hours: Math.max(1, Math.min(24, asInt(row?.lead_hours, 3))),
+    paused: row?.paused === true,
   }
 }
 
@@ -518,7 +595,7 @@ async function patchRun(id: string, patch: Json): Promise<RunRow> {
   return (rows[0] || await getRun(id)) as RunRow
 }
 
-async function createRun(settings: Settings): Promise<RunRow> {
+async function createRun(settings: Settings, extra: Json = {}): Promise<RunRow> {
   const row = await sbInsert('auto_blog_runs', {
     status: 'pending',
     step: 'topic',
@@ -527,6 +604,7 @@ async function createRun(settings: Settings): Promise<RunRow> {
     message: 'Run created',
     started_at: nowIso(),
     updated_at: nowIso(),
+    ...extra,
   })
   return row as RunRow
 }
@@ -534,6 +612,62 @@ async function createRun(settings: Settings): Promise<RunRow> {
 async function findActiveRun(): Promise<RunRow | null> {
   const rows = await sbGetRows('auto_blog_runs', "select=*&status=in.(pending,running)&order=created_at.desc&limit=1")
   return (rows[0] as RunRow) || null
+}
+
+async function acquireRunLock(runId: string): Promise<boolean> {
+  const now = nowIso()
+  const lockUntil = new Date(Date.now() + 2 * 60 * 1000).toISOString()
+  try {
+    const rows = await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(runId)}&or=(locked_until.is.null,locked_until.lt.${encodeURIComponent(now)})`, { locked_until: lockUntil, updated_at: now })
+    return Array.isArray(rows) && rows.length > 0
+  } catch {
+    // locked_until column missing in old env: allow
+    return true
+  }
+}
+
+async function releaseRunLock(runId: string): Promise<void> {
+  try { await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(runId)}`, { locked_until: null, updated_at: nowIso() }) } catch { /* ignore */ }
+}
+
+async function getSlot(id: string): Promise<SlotRow | null> {
+  try {
+    const row = await sbGetSingle('auto_blog_slots', `select=*&id=eq.${encodeURIComponent(id)}`)
+    return row ? (normalizeSlot(row) as SlotRow) : null
+  } catch (err) {
+    if (isMissingTableError(err)) return null
+    throw err
+  }
+}
+
+async function patchSlot(id: string, patch: Json): Promise<SlotRow | null> {
+  try {
+    const rows = await sbPatch('auto_blog_slots', `id=eq.${encodeURIComponent(id)}`, { ...patch, updated_at: nowIso() })
+    return rows[0] ? (normalizeSlot(rows[0]) as SlotRow) : null
+  } catch (err) {
+    if (isMissingTableError(err)) return null
+    throw err
+  }
+}
+
+async function listSlots(limit = 14): Promise<SlotRow[]> {
+  try {
+    const rows = await sbGetRows('auto_blog_slots', `select=*&order=slot_date.asc&limit=${Math.max(1, Math.min(60, limit))}`)
+    return rows.map((r: any) => normalizeSlot(r) as SlotRow)
+  } catch (err) {
+    if (isMissingTableError(err)) return []
+    throw err
+  }
+}
+
+async function listUpcomingSlots(fromDate: string, limit = 20): Promise<SlotRow[]> {
+  try {
+    const rows = await sbGetRows('auto_blog_slots', `select=*&slot_date=gte.${encodeURIComponent(fromDate)}&order=slot_date.asc&limit=${Math.max(1, Math.min(60, limit))}`)
+    return rows.map((r: any) => normalizeSlot(r) as SlotRow)
+  } catch (err) {
+    if (isMissingTableError(err)) return []
+    throw err
+  }
 }
 
 async function hasRunStartedTodayIst(): Promise<boolean> {
@@ -547,6 +681,44 @@ async function hasRunStartedTodayIst(): Promise<boolean> {
     if (Number.isNaN(d.getTime())) return false
     return istDateKey(d) === today
   })
+}
+
+async function planSlots(settings: Settings, days = 14): Promise<Json> {
+  const start = settings.start_date || istDateKey(new Date())
+  const today = istDateKey(new Date())
+  const from = start > today ? start : today
+  const pattern = normalizePattern(settings.pattern)
+  const cats = settings.categories.length ? settings.categories : DEFAULT_CATEGORIES
+  let created = 0
+  let skipped = 0
+  for (let i = 0; i < Math.max(1, Math.min(60, days)); i++) {
+    const slotDate = addDaysDateKey(from, i * Math.max(1, settings.interval_days || 1))
+    if (slotDate < today) { skipped++; continue }
+    const existing = await sbGetSingle('auto_blog_slots', `select=id,status,slot_date&slot_date=eq.${encodeURIComponent(slotDate)}`)
+    if (existing) { skipped++; continue }
+    const target = pickPatternTarget(pattern, start, slotDate)
+    const diff = Math.max(0, dateDiffDays(slotDate, start))
+    const category = cats[diff % cats.length] || cats[0] || 'Digital marketing'
+    const scheduledAt = istDateTimeToUtcIso(slotDate, settings.publish_time || '09:00')
+    if (new Date(scheduledAt).getTime() < Date.now() - 60_000) { skipped++; continue }
+    try {
+      await sbInsert('auto_blog_slots', {
+        slot_date: slotDate,
+        scheduled_at: scheduledAt,
+        target,
+        category,
+        status: 'planned',
+        message: 'Planned',
+      })
+      created++
+    } catch (err) {
+      if (isMissingTableError(err)) return { ok: false, missing_table: true, error: 'auto_blog_slots table missing. Run SQL first.' }
+      const msg = str((err as any)?.message || err).toLowerCase()
+      if (msg.includes('duplicate') || msg.includes('unique')) { skipped++; continue }
+      throw err
+    }
+  }
+  return { ok: true, created, skipped, from, days, pattern, interval_days: settings.interval_days, publish_time: settings.publish_time }
 }
 
 async function recentTitles(limit = 100): Promise<string[]> {
@@ -1076,9 +1248,13 @@ function seoPrompt(state: Json, fullMarkdown: string): string {
 
 // ---------- step implementations ----------
 async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
+  const state0 = (run.state || {}) as Json
+  const slotId = str((run as any).slot_id || state0.slot_id)
+  let slot: SlotRow | null = null
+  if (slotId) slot = await getSlot(slotId)
   const cats = settings.categories.length ? settings.categories : DEFAULT_CATEGORIES
   const idx = Math.abs(asInt(settings.last_category_index, 0)) % cats.length
-  const category = cats[idx]
+  const category = str(slot?.category) || str(state0.category) || cats[idx]
   const nextIndex = (idx + 1) % cats.length
 
   // monthly counter reset
@@ -1087,10 +1263,10 @@ async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
   let serpUsed = settings.serp_used || 0
   if (serpMonth !== mKey) { serpMonth = mKey; serpUsed = 0 }
 
-  // update category rotation now (idempotent per run creation)
   await patchSettings({ last_category_index: nextIndex, serp_month: serpMonth, serp_used: serpUsed })
 
   const state: Json = {
+    ...state0,
     category,
     category_index: idx,
     language: settings.language || 'English',
@@ -1102,12 +1278,18 @@ async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
     draft_so_far: '',
     sections: [],
     section_index: 0,
+    slot_id: slotId || str(state0.slot_id) || null,
+    slot_target: normalizeTarget(slot?.target || state0.slot_target || 'portfolio'),
+    slot_scheduled_at: str(slot?.scheduled_at || state0.slot_scheduled_at) || null,
+    custom_topic: str(slot?.custom_topic || state0.custom_topic) || '',
   }
+
+  if (slotId) await patchSlot(slotId, { status: 'preparing', run_id: run.id, message: 'Preparing content...' })
 
   await patchRun(run.id, {
     status: 'running',
     step: 'research',
-    topic: category,
+    topic: state.custom_topic || category,
     message: `Category picked: ${category}. Starting research...`,
     state,
     retries: 0,
@@ -1148,22 +1330,36 @@ async function stepResearch(run: RunRow, settings: Settings): Promise<Json> {
   const newSerpUsed = serpUsed + serpCalls
   await patchSettings({ serp_month: serpMonth, serp_used: newSerpUsed })
 
-  // pick topic with Groq using research
+  // pick topic with Groq using research (or honor slot custom topic)
   const recent = await recentTitles(100)
-  const prompt = topicPrompt(category, str(state.language) || settings.language, research, recent, settings.extra_instructions)
-  const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
-  const data = parseJsonText(raw)
-
-  const allowed = new Set(research.map((r) => r.link))
-  const usedResearch = cleanSources(data.research_used).filter((r) => allowed.has(r.link))
-
-  const title = clamp(data.title, 90)
-  if (!title || title.length < 20) throw new Error('AI did not return a valid topic title.')
-  const focus = clamp(data.focus_keyword, 80) || clamp(title.split(' ').slice(0, 4).join(' '), 80)
-  const targetReader = clamp(data.target_reader, 120) || 'Beginners'
-  const imageQuery = clamp(data.image_query, 60).split(/\s+/).slice(0, 3).join(' ') || category.split(/\s+/).slice(0, 2).join(' ')
-  const imageQueries = cleanImageQueries((data as any).image_queries)
-  const finalImageQueries = imageQueries.length ? imageQueries : buildImageQueries({ ...state, title, focus_keyword: focus, category, image_query: imageQuery })
+  const customTopic = str((state as any).custom_topic)
+  let title = ''
+  let focus = ''
+  let targetReader = 'Beginners'
+  let imageQuery = ''
+  let usedResearch: SerpItem[] = []
+  let finalImageQueries: string[] = []
+  if (customTopic) {
+    title = clamp(customTopic, 90)
+    focus = clamp(title.split(' ').slice(0, 5).join(' '), 80)
+    usedResearch = []
+    imageQuery = category.split(/\s+/).slice(0, 2).join(' ')
+    finalImageQueries = buildImageQueries({ ...state, title, focus_keyword: focus, category, image_query: imageQuery })
+    researchNote = researchNote ? `${researchNote} Custom topic used.` : 'Custom topic used.'
+  } else {
+    const prompt = topicPrompt(category, str(state.language) || settings.language, research, recent, settings.extra_instructions)
+    const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
+    const data = parseJsonText(raw)
+    const allowed = new Set(research.map((r) => r.link))
+    usedResearch = cleanSources(data.research_used).filter((r) => allowed.has(r.link))
+    title = clamp(data.title, 90)
+    if (!title || title.length < 20) throw new Error('AI did not return a valid topic title.')
+    focus = clamp(data.focus_keyword, 80) || clamp(title.split(' ').slice(0, 4).join(' '), 80)
+    targetReader = clamp(data.target_reader, 120) || 'Beginners'
+    imageQuery = clamp(data.image_query, 60).split(/\s+/).slice(0, 3).join(' ') || category.split(/\s+/).slice(0, 2).join(' ')
+    const imageQueries = cleanImageQueries((data as any).image_queries)
+    finalImageQueries = imageQueries.length ? imageQueries : buildImageQueries({ ...state, title, focus_keyword: focus, category, image_query: imageQuery })
+  }
 
   const nextState: Json = {
     ...state,
@@ -1429,35 +1625,69 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
   }
   if (!md.includes('/#contact')) md = md + '\n\n[Contact me](/#contact)'
 
+  const slotId = str((run as any).slot_id || (state as any).slot_id)
+  const slotTarget = normalizeTarget((state as any).slot_target || 'portfolio')
+  const slotScheduledAt = str((state as any).slot_scheduled_at) || null
+  const isSlotRun = !!slotId
+
+  if (slotId) {
+    const existingSlot = await getSlot(slotId)
+    if (existingSlot?.post_id) {
+      const existingPost = await sbGetSingle('blog_posts', `select=id,status,slug,title&id=eq.${encodeURIComponent(str(existingSlot.post_id))}`)
+      if (existingPost) {
+        await patchRun(run.id, { status: str(existingSlot.status) === 'ready' ? 'done' : 'needs_approval', step: 'save', post_id: existingSlot.post_id, message: 'Post already exists for this slot.', finished_at: nowIso() })
+        return { state, done: true, terminal: 'done', post_id: existingSlot.post_id, slot_id: slotId }
+      }
+    }
+  }
+
   // one final duplicate guard
   if (await hasDuplicateTitle(title)) {
-    await patchRun(run.id, { status: 'failed', step: 'save', message: `Duplicate title detected: ${title}`, finished_at: nowIso() })
+    const msg = `Duplicate title detected: ${title}`
+    await patchRun(run.id, { status: 'failed', step: 'save', message: msg, finished_at: nowIso() })
+    if (slotId) await patchSlot(slotId, { status: 'failed', run_id: run.id, message: msg })
     return { state, done: true, terminal: 'failed' }
   }
 
   const checks = contentChecks({ ...state, draft_so_far: md })
   const imageMissing = !str(state.cover_image_url)
   const triedQueries = Array.isArray(state.image_queries_tried) ? (state.image_queries_tried as unknown[]).map((x) => str(x)).filter(Boolean).slice(0, 30) : []
-  let status: 'draft' | 'published' = 'draft'
-  let runStatus: 'needs_approval' | 'done' = 'needs_approval'
+  let status: 'draft' | 'published' | 'scheduled' = 'draft'
+  let runStatus: 'needs_approval' | 'done' | 'failed' = 'needs_approval'
+  let slotStatus: string = 'needs_approval'
   let message = ''
+  let publishedAt: string | null = null
 
-  if (imageMissing) {
-    status = 'draft'
-    runStatus = 'needs_approval'
-    message = `no good image found. Queries tried: ${triedQueries.join(' | ') || 'none'}`
-  } else if (settings.mode === 'auto' && checks.ok) {
-    status = 'published'
-    runStatus = 'done'
-    message = 'Auto-published (passed checks).'
-  } else if (settings.mode === 'auto' && !checks.ok) {
-    status = 'draft'
-    runStatus = 'needs_approval'
-    message = `Kept as draft (auto checks failed: ${checks.reasons.join(', ')}).`
+  if (isSlotRun) {
+    if (imageMissing) {
+      status = 'draft'; runStatus = 'failed'; slotStatus = 'failed'
+      message = `no good image found. Queries tried: ${triedQueries.join(' | ') || 'none'}`
+    } else if (settings.mode === 'auto' && checks.ok) {
+      status = 'scheduled'; runStatus = 'done'; slotStatus = 'ready'
+      publishedAt = slotScheduledAt || nowIso()
+      message = `Scheduled for ${publishedAt} (IST slot).`
+    } else if (settings.mode === 'auto' && !checks.ok) {
+      status = 'draft'; runStatus = 'failed'; slotStatus = 'failed'
+      message = `Auto checks failed: ${checks.reasons.join(', ')}`
+    } else {
+      status = 'draft'; runStatus = 'needs_approval'; slotStatus = 'needs_approval'
+      message = 'Draft ready for review. Approve to schedule.'
+    }
   } else {
-    status = 'draft'
-    runStatus = 'needs_approval'
-    message = 'Draft ready for review.'
+    if (imageMissing) {
+      status = 'draft'; runStatus = 'needs_approval'
+      message = `no good image found. Queries tried: ${triedQueries.join(' | ') || 'none'}`
+    } else if (settings.mode === 'auto' && checks.ok) {
+      status = 'published'; runStatus = 'done'
+      publishedAt = nowIso()
+      message = 'Auto-published (passed checks).'
+    } else if (settings.mode === 'auto' && !checks.ok) {
+      status = 'draft'; runStatus = 'needs_approval'
+      message = `Kept as draft (auto checks failed: ${checks.reasons.join(', ')}).`
+    } else {
+      status = 'draft'; runStatus = 'needs_approval'
+      message = 'Draft ready for review.'
+    }
   }
 
   const now = nowIso()
@@ -1482,7 +1712,7 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     category: str(state.category) || (settings.categories[0] || 'Digital marketing'),
     tags,
     status,
-    published_at: status === 'published' ? now : null,
+    published_at: publishedAt || (status === 'published' ? now : null),
     seo_title: clamp(state.meta_title, 70) || `${clamp(title, 45)} | Sachin Moun`,
     seo_description: clamp(state.meta_description, 160),
     faq,
@@ -1497,9 +1727,10 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     auto_generated: true,
     sources,
     image_credit: imageCreditText,
-    post_to_blogger: !!settings.blogger_enabled,
+    post_to_blogger: !!settings.blogger_enabled || (isSlotRun && (slotTarget === 'blogger' || slotTarget === 'both')),
     blogger_mode: settings.blogger_mode || 'teaser',
     blogger_draft: settings.blogger_draft !== false,
+    publish_target: isSlotRun ? slotTarget : 'portfolio',
     updated_at: now,
   }
 
@@ -1513,6 +1744,10 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     )
   }
 
+  if (slotId) {
+    await patchSlot(slotId, { status: slotStatus, run_id: run.id, post_id: str((post as any)?.id) || null, message })
+  }
+
   await patchRun(run.id, {
     status: runStatus,
     step: 'save',
@@ -1520,11 +1755,11 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     image_credit: imageCreditText,
     message,
     finished_at: now,
-    state: { ...state, saved_post_id: post?.id || null, saved_status: status, content_checks: checks, image_queries_tried: triedQueries },
+    state: { ...state, saved_post_id: post?.id || null, saved_status: status, content_checks: checks, image_queries_tried: triedQueries, slot_id: slotId || null, slot_target: slotTarget },
     retries: 0,
   })
 
-  return { state, done: true, terminal: runStatus, post_id: post?.id || null }
+  return { state, done: true, terminal: runStatus, post_id: post?.id || null, slot_id: slotId || null }
 }
 
 // ---------- dispatcher ----------
@@ -1548,11 +1783,14 @@ async function processRun(run: RunRow, settings: Settings): Promise<Json> {
   if (['done', 'failed', 'needs_approval'].includes(str(current.status))) {
     return { ok: true, run_id: current.id, status: current.status, step: current.step, message: current.message || 'Run already finished.' }
   }
+  const locked = await acquireRunLock(current.id)
+  if (!locked) return { ok: true, run_id: current.id, status: current.status, step: current.step, skipped: 'locked', message: 'Run is locked by another tick.' }
   try {
     await patchRun(current.id, { status: 'running', message: `Running step: ${str(current.step) || 'topic'}` })
     const before = (await getRun(current.id)) as RunRow
     const result = await runStep(before, settings)
     const after = await getRun(current.id)
+    await releaseRunLock(current.id)
     return {
       ok: true,
       run_id: current.id,
@@ -1560,10 +1798,12 @@ async function processRun(run: RunRow, settings: Settings): Promise<Json> {
       step: after?.step || null,
       topic: after?.topic || null,
       post_id: after?.post_id || null,
+      slot_id: (after as any)?.slot_id || (current as any)?.slot_id || null,
       message: after?.message || str((result as any)?.message) || 'Step completed.',
       image_credit: after?.image_credit || null,
     }
   } catch (err) {
+    await releaseRunLock(current.id)
     const e = err as any
     const msg = str(e?.message || err) || 'Step failed.'
     const retries = asInt(current.retries, 0) + 1
@@ -1574,6 +1814,8 @@ async function processRun(run: RunRow, settings: Settings): Promise<Json> {
     }
     if (retries >= MAX_RETRIES) {
       await patchRun(current.id, { status: 'failed', retries, finished_at: nowIso(), message: msg.slice(0, 500) })
+      const slotId = str((current as any)?.slot_id)
+      if (slotId) await patchSlot(slotId, { status: 'failed', run_id: current.id, message: msg.slice(0, 300) })
       return { ok: false, run_id: current.id, status: 'failed', step: current.step, error: msg, retries }
     }
     await patchRun(current.id, { status: 'pending', retries, message: `Step failed, will retry (${retries}/${MAX_RETRIES}): ${msg}`.slice(0, 500) })
@@ -1583,9 +1825,12 @@ async function processRun(run: RunRow, settings: Settings): Promise<Json> {
 
 async function handleStatus() {
   const settings = await ensureSettings()
-  const runs = await sbGetRows('auto_blog_runs', 'select=id,status,step,topic,post_id,message,serp_used,image_credit,retries,started_at,finished_at,updated_at&order=started_at.desc&limit=10')
+  const runs = await sbGetRows('auto_blog_runs', 'select=id,status,step,topic,post_id,message,serp_used,image_credit,retries,started_at,finished_at,updated_at,slot_id,locked_until&order=started_at.desc&limit=10')
   const active = runs.find((r) => ['pending', 'running'].includes(str(r.status))) || null
   const now = new Date()
+  let slots: any[] = []
+  try { slots = await listUpcomingSlots(istDateKey(now), 20) } catch { slots = [] }
+  const nextSlot = slots.find((s) => ['planned','preparing','needs_approval','ready'].includes(str(s.status)) && str(s.scheduled_at)) || null
   return ok({
     settings: {
       enabled: settings.enabled,
@@ -1601,14 +1846,177 @@ async function handleStatus() {
       serp_used: settings.serp_used,
       serp_limit: 250,
       last_category_index: settings.last_category_index,
+      image_style: settings.image_style,
+      allow_people: settings.allow_people,
+      start_date: settings.start_date,
+      publish_time: settings.publish_time,
+      interval_days: settings.interval_days,
+      pattern: settings.pattern,
+      lead_hours: settings.lead_hours,
+      paused: settings.paused,
     },
     server_time_ist: istParts(now),
+    next_slot: nextSlot,
     active_run: active,
     recent_runs: runs,
+    upcoming_slots: slots.slice(0, 14),
   })
 }
 
-async function handleTick(trigger: 'tick' | 'run') {
+async function dueSlotForPrepare(settings: Settings): Promise<SlotRow | null> {
+  try {
+    const now = Date.now()
+    const rows = await sbGetRows('auto_blog_slots', "select=*&status=in.(planned,preparing)&order=scheduled_at.asc&limit=20")
+    for (const r of rows) {
+      const slot = normalizeSlot(r) as SlotRow
+      if (slot.status === 'preparing') {
+        // allow resume if run exists pending; if run done/failed, skip (needs manual)
+        if (slot.run_id) {
+          const run = await getRun(slot.run_id)
+          if (run && ['pending','running'].includes(str(run.status))) return slot
+        }
+        continue
+      }
+      if (slot.status !== 'planned') continue
+      if (!slot.scheduled_at) continue
+      const t = new Date(slot.scheduled_at).getTime()
+      if (!Number.isFinite(t)) continue
+      const leadMs = Math.max(1, settings.lead_hours || 3) * 60 * 60 * 1000
+      if (t - leadMs <= now) return slot
+    }
+    return null
+  } catch (err) {
+    if (isMissingTableError(err)) return null
+    throw err
+  }
+}
+
+async function startSlotRun(slot: SlotRow, settings: Settings): Promise<RunRow> {
+  // don't create duplicate run for slot
+  if (slot.run_id) {
+    const existing = await getRun(slot.run_id)
+    if (existing && ['pending', 'running', 'needs_approval', 'done'].includes(str(existing.status))) return existing
+  }
+  const run = await createRun(settings, { slot_id: slot.id, message: `Run created for slot ${slot.slot_date}` , state: { slot_id: slot.id, slot_target: slot.target, slot_scheduled_at: slot.scheduled_at, custom_topic: slot.custom_topic || '', category: slot.category || '' } })
+  await patchSlot(slot.id, { status: 'preparing', run_id: run.id, message: 'Preparing content...' })
+  return run
+}
+
+async function bloggerPublishPost(postId: string, authMode: { via: 'cron' | 'admin'; email?: string }): Promise<Json> {
+  const { url, key } = sbEnv()
+  const fnUrl = `${url}/functions/v1/blogger-publish`
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', 'apikey': Deno.env.get('SUPABASE_ANON_KEY') || key }
+  const cronSecret = Deno.env.get('CRON_SECRET') || Deno.env.get('AUTO_BLOG_SECRET') || ''
+  if (authMode.via === 'cron') {
+    if (cronSecret) headers['x-cron-secret'] = cronSecret
+    headers['Authorization'] = `Bearer ${Deno.env.get('SUPABASE_ANON_KEY') || key}`
+  } else {
+    // shouldn't be used; admin flow uses UI button directly
+    headers['Authorization'] = `Bearer ${Deno.env.get('SUPABASE_ANON_KEY') || key}`
+    if (cronSecret) headers['x-cron-secret'] = cronSecret
+  }
+  const res = await fetch(fnUrl, { method: 'POST', headers, body: JSON.stringify({ action: 'publish', post_id: postId }) })
+  const data = await readJson(res)
+  if (!data) return { ok: false, error: `blogger-publish returned non-JSON (${res.status})` }
+  return data as Json
+}
+
+async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string }): Promise<Response> {
+  const now = Date.now()
+  let slots: SlotRow[] = []
+  try {
+    const rows = await sbGetRows('auto_blog_slots', `select=*&status=eq.ready&scheduled_at=lte.${encodeURIComponent(nowIso())}&order=scheduled_at.asc&limit=10`)
+    slots = rows.map((r: any) => normalizeSlot(r) as SlotRow)
+  } catch (err) {
+    if (isMissingTableError(err)) return bad('auto_blog_slots table missing. Run SQL first.')
+    throw err
+  }
+  if (!slots.length) return ok({ message: 'No due slots.', published: 0 })
+
+  const results: any[] = []
+  for (const slot of slots) {
+    const slotTime = slot.scheduled_at ? new Date(slot.scheduled_at).getTime() : NaN
+    if (!Number.isFinite(slotTime) || slotTime > now) continue
+    const postId = str(slot.post_id)
+    if (!postId) { await patchSlot(slot.id, { status: 'failed', message: 'Slot has no post_id.' }); results.push({ slot_id: slot.id, ok:false, error:'no post' }); continue }
+    const post = await sbGetSingle('blog_posts', `select=id,status,published_at,publish_target,blogger_post_id,blogger_is_live,blogger_error,noindex,content_html,title&id=eq.${encodeURIComponent(postId)}`)
+    if (!post) { await patchSlot(slot.id, { status: 'failed', message: 'Post not found.' }); results.push({ slot_id: slot.id, ok:false, error:'post not found' }); continue }
+
+    const target = normalizeTarget(post.publish_target || slot.target)
+    try {
+      // portfolio/both: make sure it's live once time passed
+      if (target === 'portfolio' || target === 'both') {
+        const patch: Json = { updated_at: nowIso() }
+        const pubAt = str(post.published_at)
+        if (!pubAt || new Date(pubAt).getTime() > now) patch.published_at = nowIso()
+        // flip scheduled->published when time passed
+        if (str(post.status) === 'scheduled' || str(post.status) === 'draft') patch.status = 'published'
+        if (Object.keys(patch).length > 1) await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, patch)
+      }
+
+      let bloggerOk = true
+      let bloggerMsg = ''
+      if (target === 'blogger' || target === 'both') {
+        // never send twice
+        if (str(post.blogger_post_id)) {
+          bloggerOk = true
+          bloggerMsg = 'Already on Blogger.'
+        } else {
+          // retry up to 3 attempts with 5-min backoff tracked in slot.message/state-like counters
+          const prevMsg = str(slot.message)
+          const m = prevMsg.match(/retry (\d+)\/3/i)
+          const attempt = m ? Math.min(3, Number(m[1]) || 0) : 0
+          if (attempt >= 3) {
+            await patchSlot(slot.id, { status: 'failed', message: `Blogger publish failed after 3 tries. ${prevMsg}`.slice(0, 400) })
+            results.push({ slot_id: slot.id, ok:false, error:'blogger retries exhausted' })
+            continue
+          }
+          const nextAttempt = attempt + 1
+          await patchSlot(slot.id, { status: 'ready', message: `Publishing to Blogger (retry ${nextAttempt}/3)...` })
+          const r = await bloggerPublishPost(postId, auth)
+          if (r && r.ok === true) {
+            bloggerOk = true
+            bloggerMsg = 'Posted to Blogger.'
+          } else {
+            const errMsg = str((r as any)?.message || (r as any)?.error || 'Blogger publish failed')
+            // schedule retry by leaving slot ready; cron runs every minute but we respect 5-min gap via message timestamp
+            const last = str(slot.message).match(/last_try=([0-9T:\.\-Z]+)/)
+            const lastTry = last ? new Date(last[1]).getTime() : 0
+            const canRetryNow = !lastTry || (now - lastTry) >= 5 * 60 * 1000
+            if (!canRetryNow) {
+              results.push({ slot_id: slot.id, ok:false, retry_wait:true, error: errMsg })
+              continue
+            }
+            const msg = `Blogger error (retry ${nextAttempt}/3, last_try=${new Date().toISOString()}): ${errMsg}`.slice(0, 450)
+            if (nextAttempt >= 3) {
+              await patchSlot(slot.id, { status: 'failed', message: msg })
+            } else {
+              await patchSlot(slot.id, { status: 'ready', message: msg })
+            }
+            results.push({ slot_id: slot.id, ok:false, error: errMsg, retry: nextAttempt })
+            continue
+          }
+        }
+      }
+
+      // mark published
+      const finalPatch: Json = { status: 'published', updated_at: nowIso() }
+      if (!str(post.published_at)) finalPatch.published_at = nowIso()
+      if (target === 'blogger') { finalPatch.status = 'published' } // keep row but RLS hides blogger-only from public
+      await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, finalPatch)
+      await patchSlot(slot.id, { status: 'published', post_id: postId, message: bloggerMsg || 'Published on portfolio.' })
+      results.push({ slot_id: slot.id, ok:true, target, post_id: postId })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Publish failed'
+      await patchSlot(slot.id, { status: 'ready', message: `Publish error (will retry): ${msg}`.slice(0, 450) })
+      results.push({ slot_id: slot.id, ok:false, error: msg })
+    }
+  }
+
+  return ok({ published: results.filter(r=>r.ok).length, results })
+}
+
+async function handleTick(trigger: 'tick' | 'run', auth: { via: 'cron' | 'admin'; email?: string }) {
   const settings = await ensureSettings()
   const active = await findActiveRun()
 
@@ -1617,9 +2025,32 @@ async function handleTick(trigger: 'tick' | 'run') {
     return json({ ...result, tick: true, continued: true }, 200)
   }
 
-  // no active run: maybe start a new one
+  // if scheduler is on: plan + prepare due + publish due
+  const scheduleEnabled = !!settings.enabled && !settings.paused && !!settings.start_date
+  if (scheduleEnabled) {
+    // 1) plan next 14 days
+    try { await planSlots(settings, 14) } catch (err) { if (!isMissingTableError(err)) console.error('[auto-blog] planSlots', err) }
+
+    // 2) prepare due slot (one step only; runStep handles one step)
+    const due = await dueSlotForPrepare(settings)
+    if (due) {
+      const run = await startSlotRun(due, settings)
+      const result = await processRun(run, settings)
+      return json({ ...result, tick: true, started_new: !due.run_id, slot_id: due.id, slot_date: due.slot_date, scheduled: true }, 200)
+    }
+
+    // 3) publish due ready slots
+    const pub = await handlePublishDue(auth)
+    const pubBody = await pub.clone().json().catch(() => ({}))
+    if ((pubBody as any)?.published > 0 || ((pubBody as any)?.results || []).length > 0) {
+      return json({ ok: true, tick: true, publish_due: pubBody }, 200)
+    }
+  }
+
+  // legacy fallback (old run_hour daily behavior) when scheduler not configured
   if (trigger === 'tick') {
     if (!settings.enabled) return ok({ skipped: 'disabled', message: 'Auto blog is disabled.' })
+    if (scheduleEnabled) return ok({ skipped: 'nothing_due', message: 'No slot needs preparation or publishing right now.' })
     const hourNow = istHour(new Date())
     if (hourNow < settings.run_hour) {
       return ok({ skipped: 'not_time', message: `Not time yet (IST hour ${hourNow}, scheduled ${settings.run_hour}:00).` })
@@ -1628,7 +2059,7 @@ async function handleTick(trigger: 'tick' | 'run') {
     if (startedToday) return ok({ skipped: 'already_ran_today', message: 'A run already started today (IST).' })
   }
 
-  // trigger=run (manual) OR tick is due
+  // trigger=run (manual) OR tick is due (legacy)
   const run = await createRun(settings)
   const result = await processRun(run, settings)
   return json({ ...result, tick: true, started_new: true }, 200)
@@ -1714,6 +2145,108 @@ async function handleImageCandidates(body: Json) {
   })
 }
 
+async function handlePlan(body: Json) {
+  const settings = await ensureSettings()
+  const days = Math.max(1, Math.min(60, asInt((body as any).days, 14)))
+  const res = await planSlots(settings, days)
+  if ((res as any).ok === false) return bad(str((res as any).error || 'Could not plan slots.'), res as Json)
+  return ok(res as Json)
+}
+
+async function handlePublishDueAction(auth: { via: 'cron' | 'admin'; email?: string }) {
+  return await handlePublishDue(auth)
+}
+
+async function handleSlotUpdate(body: Json) {
+  const id = str((body as any).id)
+  if (!id) return bad('Slot id missing.')
+  const slot = await getSlot(id)
+  if (!slot) return bad('Slot not found.')
+  if (['preparing', 'ready', 'published'].includes(str(slot.status))) {
+    // allow limited edits? only message/skip not here
+    const allow = ['failed','planned','needs_approval','skipped'].includes(str(slot.status))
+    if (!allow) return bad(`Slot is ${slot.status}; cannot edit now.`)
+  }
+  const patch: Json = { updated_at: nowIso() }
+  if ((body as any).target != null) patch.target = normalizeTarget((body as any).target)
+  if ((body as any).category != null) patch.category = clamp((body as any).category, 80) || null
+  if ((body as any).custom_topic != null) patch.custom_topic = clamp((body as any).custom_topic, 200) || null
+  if ((body as any).slot_date != null || (body as any).date != null) {
+    const slotDate = str((body as any).slot_date || (body as any).date)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(slotDate)) return bad('slot_date must be YYYY-MM-DD.')
+    patch.slot_date = slotDate
+    const time = str((body as any).time || (body as any).publish_time) || '09:00'
+    patch.scheduled_at = istDateTimeToUtcIso(slotDate, time)
+  } else if ((body as any).time != null || (body as any).publish_time != null) {
+    const time = str((body as any).time || (body as any).publish_time) || '09:00'
+    patch.scheduled_at = istDateTimeToUtcIso(str(slot.slot_date), time)
+  }
+  if ((body as any).status === 'planned' && ['failed','skipped','needs_approval'].includes(str(slot.status))) {
+    patch.status = 'planned'; patch.message = 'Planned (reset).'; patch.run_id = null; patch.post_id = null
+  }
+  const updated = await patchSlot(id, patch)
+  return ok({ slot: updated, message: 'Slot updated.' })
+}
+
+async function handleSlotSkip(body: Json) {
+  const id = str((body as any).id)
+  if (!id) return bad('Slot id missing.')
+  const slot = await getSlot(id)
+  if (!slot) return bad('Slot not found.')
+  if (str(slot.status) === 'published') return bad('Published slot cannot be skipped.')
+  const updated = await patchSlot(id, { status: 'skipped', message: 'Skipped by admin.' })
+  return ok({ slot: updated, message: 'Slot skipped.' })
+}
+
+async function handleSlotPrepare(body: Json) {
+  const id = str((body as any).id)
+  if (!id) return bad('Slot id missing.')
+  const settings = await ensureSettings()
+  const slot = await getSlot(id)
+  if (!slot) return bad('Slot not found.')
+  if (!['planned','failed','needs_approval','skipped'].includes(str(slot.status))) {
+    if (str(slot.status) === 'preparing') return ok({ message: 'Slot is already preparing.', slot })
+    return bad(`Slot is ${slot.status}; cannot prepare now.`)
+  }
+  await patchSlot(id, { status: 'planned', message: 'Manual prepare requested.', run_id: null, post_id: null })
+  const fresh = (await getSlot(id)) as SlotRow
+  const run = await startSlotRun(fresh, settings)
+  const result = await processRun(run, settings)
+  return json({ ...result, tick: true, slot_id: id, started_new: true }, 200)
+}
+
+async function handleSlotApprove(body: Json) {
+  const id = str((body as any).id)
+  if (!id) return bad('Slot id missing.')
+  const slot = await getSlot(id)
+  if (!slot) return bad('Slot not found.')
+  const postId = str(slot.post_id)
+  if (!postId) return bad('Slot has no post yet.')
+  const post = await sbGetSingle('blog_posts', `select=id,status,published_at,title,noindex,content_html,cover_image_url&id=eq.${encodeURIComponent(postId)}`)
+  if (!post) return bad('Post not found for this slot.')
+  if (!str(post.title)) return bad('Post title missing.')
+  if (!str(post.content_html) && !str((post as any).content)) return bad('Post content missing.')
+  const sched = str(slot.scheduled_at)
+  const now = Date.now()
+  const schedTime = sched ? new Date(sched).getTime() : NaN
+  const publishAt = (Number.isFinite(schedTime) && schedTime > now) ? new Date(schedTime).toISOString() : nowIso()
+  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: publishAt, updated_at: nowIso(), noindex: false })
+  await patchSlot(id, { status: 'ready', message: `Approved. Scheduled for ${publishAt}.`, post_id: postId })
+  return ok({ slot_id: id, post_id: postId, scheduled_at: publishAt, message: 'Slot approved and scheduled.' })
+}
+
+async function handleSlotPostNow(body: Json, auth: { via: 'cron' | 'admin'; email?: string }) {
+  const id = str((body as any).id)
+  if (!id) return bad('Slot id missing.')
+  const slot = await getSlot(id)
+  if (!slot) return bad('Slot not found.')
+  const postId = str(slot.post_id)
+  if (!postId) return bad('Slot has no post yet. Prepare it first.')
+  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: nowIso(), updated_at: nowIso() })
+  await patchSlot(id, { status: 'ready', scheduled_at: nowIso(), message: 'Post now requested.' })
+  return await handlePublishDue(auth)
+}
+
 async function handleImageApply(body: Json) {
   const postId = str((body as any).post_id)
   const pixabayId = String((body as any).pixabay_id || '').trim()
@@ -1794,9 +2327,16 @@ Deno.serve(async (req: Request) => {
     if (action === 'test_pixabay') return await handleTestPixabay()
     if (action === 'image_candidates') return await handleImageCandidates(body)
     if (action === 'image_apply') return await handleImageApply(body)
-    if (action === 'tick') return await handleTick('tick')
-    if (action === 'run') return await handleTick('run')
-    return bad(`Unknown action: ${action}. Use run, tick, status, test_serp, test_pixabay, image_candidates, or image_apply.`)
+    if (action === 'plan') return await handlePlan(body)
+    if (action === 'publish_due') return await handlePublishDueAction(auth)
+    if (action === 'slot_update') return await handleSlotUpdate(body)
+    if (action === 'slot_skip') return await handleSlotSkip(body)
+    if (action === 'slot_prepare') return await handleSlotPrepare(body)
+    if (action === 'slot_approve') return await handleSlotApprove(body)
+    if (action === 'slot_post_now') return await handleSlotPostNow(body, auth)
+    if (action === 'tick') return await handleTick('tick', auth)
+    if (action === 'run') return await handleTick('run', auth)
+    return bad(`Unknown action: ${action}. Use run, tick, status, plan, publish_due, slot_update, slot_skip, slot_prepare, slot_approve, slot_post_now, test_serp, test_pixabay, image_candidates, or image_apply.`)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Auto-blog agent failed.'
     console.error('[auto-blog] error:', message)

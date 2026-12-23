@@ -224,6 +224,7 @@ export default function Blog({ notify }) {
                             <span className="table-title">{displayTitle(row.title) || 'Untitled'}</span>
                             <span className="blog-slug">/blog/{row.slug}</span>
                             <div className="blog-badge-row">
+                              {row.publish_target && row.publish_target !== 'portfolio' && <span className={`status-pill ${row.publish_target === 'blogger' ? 'info' : 'muted'} blog-flags`}>{row.publish_target === 'both' ? 'Both' : 'Blogger only'}</span>}
                               {row.noindex && <span className="status-pill warning blog-flags">Hidden from Google</span>}
                               {row.blogger_post_id && <span className={`status-pill ${row.blogger_is_live ? 'published' : 'scheduled'} blog-flags`}>Blogger {row.blogger_is_live ? 'Live' : 'Draft'}</span>}
                             </div>
@@ -259,6 +260,7 @@ export default function Blog({ notify }) {
                     <p className="blog-slug">/blog/{row.slug}</p>
                     <div className="blog-card-badges">
                       <span className={`status-pill seo-score-pill ${score === 15 ? 'success' : score >= 10 ? 'warning' : 'danger'}`}>SEO {score}/15</span>
+                      {row.publish_target && row.publish_target !== 'portfolio' && <span className={`status-pill ${row.publish_target === 'blogger' ? 'info' : 'muted'}`}>{row.publish_target === 'both' ? 'Both' : 'Blogger only'}</span>}
                       {row.noindex && <span className="status-pill warning">Hidden from Google</span>}
                       {row.blogger_post_id && <span className={`status-pill ${row.blogger_is_live ? 'published' : 'scheduled'}`}>Blogger {row.blogger_is_live ? 'Live' : 'Draft'}</span>}
                     </div>

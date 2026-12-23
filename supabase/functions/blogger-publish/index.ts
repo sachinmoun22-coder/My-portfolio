@@ -2,7 +2,7 @@ type Json = Record<string, unknown>
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-cron-secret',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 }
 
@@ -49,7 +49,20 @@ function decodeJwtPayload(token: string): Json | null {
   }
 }
 
-async function verifyAdmin(req: Request): Promise<{ ok: true; email: string } | { ok: false; message: string; reason: string }> {
+function safeEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false
+  let out = 0
+  for (let i = 0; i < a.length; i++) out |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return out === 0
+}
+
+async function verifyAdmin(req: Request): Promise<{ ok: true; email: string; via: 'admin' | 'cron' } | { ok: false; message: string; reason: string }> {
+  const cronSecret = str(Deno.env.get('CRON_SECRET'))
+  const provided = str(req.headers.get('x-cron-secret'))
+  if (cronSecret && provided && safeEqual(provided, cronSecret)) {
+    return { ok: true, email: 'cron@local', via: 'cron' }
+  }
+
   const token = getBearerToken(req)
   if (!token) return { ok: false, reason: 'no_token', message: 'Please log in again (no_token).' }
 
@@ -74,7 +87,7 @@ async function verifyAdmin(req: Request): Promise<{ ok: true; email: string } | 
     return { ok: false, reason: 'email_mismatch', message: 'This account is not the admin (email_mismatch).' }
   }
 
-  return { ok: true, email }
+  return { ok: true, email, via: 'admin' }
 }
 
 function rateLimitHit(email: string): boolean {
@@ -220,13 +233,15 @@ async function supabaseGetPost(env: Record<string, string>, authHeader: string, 
   return row as Json
 }
 
-async function supabasePatchPost(env: Record<string, string>, authHeader: string, postId: string, patch: Json): Promise<void> {
+async function supabasePatchPost(env: Record<string, string>, authHeader: string, postId: string, patch: Json, useServiceRole = false): Promise<void> {
   const url = `${env.SUPABASE_URL}/rest/v1/blog_posts?id=eq.${encodeURIComponent(postId)}`
+  const key = useServiceRole ? env.SUPABASE_SERVICE_ROLE_KEY : env.SUPABASE_ANON_KEY
+  const auth = useServiceRole ? `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}` : authHeader
   await fetchJson(url, {
     method: 'PATCH',
     headers: {
-      apikey: env.SUPABASE_ANON_KEY,
-      Authorization: authHeader,
+      apikey: key,
+      Authorization: auth,
       'Content-Type': 'application/json',
       Prefer: 'return=minimal',
     },
@@ -251,7 +266,9 @@ function buildBloggerHtml(post: Json, siteUrl: string): string {
   const cover = str(post.cover_image_url)
   const coverAlt = str(post.cover_alt) || title
   const contentHtml = absolutizeHtml(str(post.content_html), siteUrl)
-  const mode = str(post.blogger_mode) === 'teaser' ? 'teaser' : 'full'
+  const publishTarget = str(post.publish_target) || 'portfolio'
+  const isBloggerOnly = publishTarget === 'blogger'
+  const mode = isBloggerOnly ? 'full' : (str(post.blogger_mode) === 'teaser' ? 'teaser' : 'full')
   const canonical = `${siteUrl}/blog/${encodeURIComponent(slug)}`
   const faq = Array.isArray(post.faq) ? post.faq as Json[] : []
 
@@ -262,7 +279,9 @@ function buildBloggerHtml(post: Json, siteUrl: string): string {
   }
 
   if (mode === 'full') {
-    parts.push(`<p>Originally published on <a href="${escapeHtml(canonical)}">my portfolio</a>.</p>`)
+    if (!isBloggerOnly) {
+      parts.push(`<p>Originally published on <a href="${escapeHtml(canonical)}">my portfolio</a>.</p>`)
+    }
     parts.push(contentHtml)
     const cleanFaq = faq
       .map(item => ({ q: str(item?.q), a: str(item?.a) }))
@@ -274,7 +293,11 @@ function buildBloggerHtml(post: Json, siteUrl: string): string {
         parts.push(`<p>${escapeHtml(item.a)}</p>`)
       }
     }
-    parts.push(`<p><a href="${escapeHtml(canonical)}">Read this article on my website</a></p>`)
+    if (isBloggerOnly) {
+      parts.push(`<p>More from Sachin Moun: <a href="${escapeHtml(siteUrl)}">my portfolio</a></p>`)
+    } else {
+      parts.push(`<p><a href="${escapeHtml(canonical)}">Read this article on my website</a></p>`)
+    }
   } else {
     if (excerpt) parts.push(`<p>${escapeHtml(excerpt)}</p>`)
     const h2s = extractH2Texts(contentHtml)
@@ -314,8 +337,9 @@ Deno.serve(async (req: Request) => {
   }
   const email = auth.email
   const authHeader = req.headers.get('Authorization') || req.headers.get('authorization') || ''
+  const useServiceRole = auth.via === 'cron'
 
-  if (rateLimitHit(email)) {
+  if (auth.via !== 'cron' && rateLimitHit(email)) {
     console.log('[blogger-publish]', { action, reason: 'rate_limited' })
     return fail('Too many requests, wait a few minutes (rate_limited).', 'rate_limited')
   }
@@ -328,6 +352,7 @@ Deno.serve(async (req: Request) => {
     SITE_URL: normalizeSiteUrl(str(Deno.env.get('SITE_URL'))),
     SUPABASE_URL: str(Deno.env.get('SUPABASE_URL')).replace(/\/+$/, ''),
     SUPABASE_ANON_KEY: str(Deno.env.get('SUPABASE_ANON_KEY')),
+    SUPABASE_SERVICE_ROLE_KEY: str(Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')),
   }
 
   const missingGoogle = (['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'GOOGLE_REFRESH_TOKEN', 'BLOGGER_BLOG_ID'] as const)
@@ -371,7 +396,12 @@ Deno.serve(async (req: Request) => {
       return fail('Missing secrets: SUPABASE_URL, SUPABASE_ANON_KEY (missing_secrets)', 'missing_secrets')
     }
 
-    const post = await supabaseGetPost(env, authHeader, postId)
+    if (useServiceRole && !env.SUPABASE_SERVICE_ROLE_KEY) {
+      console.log('[blogger-publish]', { action, reason: 'missing_secrets' })
+      return fail('Missing secrets: SUPABASE_SERVICE_ROLE_KEY (missing_secrets)', 'missing_secrets')
+    }
+
+    const post = await supabaseGetPost(env, authHeader, postId, useServiceRole)
     if (!isLivePost(post)) {
       console.log('[blogger-publish]', { action, reason: 'not_live' })
       return fail('This post is not live yet. Publish it (or wait for schedule time) before posting to Blogger (not_live).', 'not_live')
@@ -393,12 +423,13 @@ Deno.serve(async (req: Request) => {
     const content = buildBloggerHtml(post, env.SITE_URL)
     const labels = cleanLabels(post.category, post.tags)
     const bloggerPostId = str(post.blogger_post_id)
-    const wantsDraft = post.blogger_draft === true
+    const forceLive = body.force_live === true || (auth.via === 'cron')
+    const wantsDraft = forceLive ? false : post.blogger_draft === true
 
     const saveError = async (message: string) => {
       await supabasePatchPost(env, authHeader, postId, {
         blogger_error: message.slice(0, 500),
-      })
+      }, useServiceRole)
     }
 
     if (!bloggerPostId) {
@@ -430,7 +461,7 @@ Deno.serve(async (req: Request) => {
         blogger_is_live: !wantsDraft,
         blogger_synced_at: new Date().toISOString(),
         blogger_error: null,
-      })
+      }, useServiceRole)
       console.log('[blogger-publish]', { action, reason: 'ok' })
       return ok({ blogger_post_id: newId, blogger_url: newUrl, blogger_is_live: !wantsDraft })
     }
@@ -456,7 +487,7 @@ Deno.serve(async (req: Request) => {
         blogger_url: null,
         blogger_is_live: false,
         blogger_error: 'The Blogger post was deleted, press Post to Blogger again.',
-      })
+      }, useServiceRole)
       console.log('[blogger-publish]', { action, reason: 'blogger_post_missing' })
       return fail('The Blogger post was deleted, press Post to Blogger again (blogger_post_missing).', 'blogger_post_missing')
     }
@@ -491,14 +522,14 @@ Deno.serve(async (req: Request) => {
       blogger_is_live: isLive || !wantsDraft,
       blogger_synced_at: new Date().toISOString(),
       blogger_error: null,
-    })
+    }, useServiceRole)
     console.log('[blogger-publish]', { action, reason: 'ok' })
     return ok({ blogger_post_id: bloggerPostId, blogger_url: finalUrl, blogger_is_live: isLive || !wantsDraft })
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.'
-    if (postId && env.SUPABASE_URL && env.SUPABASE_ANON_KEY) {
+    if (postId && env.SUPABASE_URL && (useServiceRole ? env.SUPABASE_SERVICE_ROLE_KEY : env.SUPABASE_ANON_KEY)) {
       try {
-        await supabasePatchPost(env, authHeader, postId, { blogger_error: String(message).slice(0, 500) })
+        await supabasePatchPost(env, authHeader, postId, { blogger_error: String(message).slice(0, 500) }, useServiceRole)
       } catch { /* ignore secondary failure */ }
     }
     const reason = /\(google_token_error\)/.test(message) ? 'google_token_error' : 'error'

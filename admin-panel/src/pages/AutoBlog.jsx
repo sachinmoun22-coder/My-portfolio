@@ -185,8 +185,17 @@ const DEFAULT_AGENT = {
   last_category_index: 0,
   extra_instructions: '',
   image_style: 'illustration',
-  allow_people: false
+  allow_people: false,
+  start_date: '',
+  publish_time: '09:00',
+  interval_days: 1,
+  pattern: ['portfolio', 'blogger'],
+  lead_hours: 3,
+  paused: false
 }
+
+const TARGET_LABELS = { portfolio: 'Portfolio', blogger: 'Blogger', both: 'Both' }
+const TARGET_CLASS = { portfolio: 'info', blogger: 'warning', both: 'success' }
 
 const STEP_LABELS = {
   topic: 'Choosing topic...',
@@ -458,6 +467,10 @@ export default function AutoBlog({ notify }) {
 
   const [imagePicker, setImagePicker] = useState({ openFor: '', post: null, candidates: [], loading: false, applyingId: null, query: '', error: '', message: '' })
   const [repeatedCovers, setRepeatedCovers] = useState({ open: false, loading: false, groups: [], error: '' })
+  const [slots, setSlots] = useState([])
+  const [slotsLoading, setSlotsLoading] = useState(false)
+  const [slotBusy, setSlotBusy] = useState('')
+  const [slotEdits, setSlotEdits] = useState({})
 
   const load = async (showSpinner = true) => {
     if (showSpinner) setLoading(true)
@@ -527,6 +540,12 @@ export default function AutoBlog({ notify }) {
           serp_used: Number(a.serp_used || 0),
           image_style: ['illustration', 'photo', 'any'].includes(a.image_style) ? a.image_style : 'illustration',
           allow_people: a.allow_people === true,
+          start_date: a.start_date || '',
+          publish_time: a.publish_time || '09:00',
+          interval_days: Number(a.interval_days || 1),
+          pattern: Array.isArray(a.pattern) ? a.pattern : (typeof a.pattern === 'string' ? (()=>{try{const p=JSON.parse(a.pattern); return Array.isArray(p)?p:['portfolio','blogger']}catch{return ['portfolio','blogger']}})() : ['portfolio','blogger']),
+          lead_hours: Number(a.lead_hours || 3),
+          paused: a.paused === true,
         }
         setAgent(nextAgent)
         setAgentBase(nextAgent)
@@ -535,6 +554,7 @@ export default function AutoBlog({ notify }) {
         setAgentBase(DEFAULT_AGENT)
       }
       setAgentRuns(agentRunsRes.data || [])
+      await loadSlots()
     } catch (err) {
       console.error('Auto Blog load failed:', err)
       const message = /does not exist|relation|column|schema cache/i.test(err.message || '')
@@ -559,6 +579,64 @@ export default function AutoBlog({ notify }) {
       if (showSpinner) setPostsLoading(false)
     }
   }
+
+  const loadSlots = async (showSpinner = false) => {
+    if (showSpinner) setSlotsLoading(true)
+    try {
+      const { data, error } = await supabase
+        .from('auto_blog_slots')
+        .select('id,slot_date,scheduled_at,target,category,custom_topic,status,run_id,post_id,message')
+        .order('slot_date', { ascending: true })
+        .limit(40)
+      if (error) {
+        if (/does not exist|relation|schema cache/i.test(error.message || '')) { setSlots([]); return }
+        throw error
+      }
+      const rows = (data || []).map(s => ({ ...s, target: TARGET_LABELS[s.target] ? s.target : 'portfolio' }))
+      setSlots(rows)
+      setSlotEdits(prev => {
+        const next = { ...prev }
+        rows.forEach(s => { if (!next[s.id]) next[s.id] = { target: s.target, date: (s.slot_date || '').slice(0,10), time: utcIsoToIstInput(s.scheduled_at).time || (agent.publish_time || '09:00'), custom_topic: s.custom_topic || '', category: s.category || '' } })
+        return next
+      })
+    } catch (err) {
+      console.error('Slots load failed:', err)
+    } finally {
+      if (showSpinner) setSlotsLoading(false)
+    }
+  }
+
+  const refreshSchedule = async () => {
+    await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+  }
+
+  const runSlotAction = async (action, body = {}, busyKey = action) => {
+    setSlotBusy(busyKey)
+    setAgentMsg('')
+    try {
+      const data = await runAutoBlog({ action, ...body })
+      setAgentMsgType('ok')
+      setAgentMsg(data.message || 'Done.')
+      await refreshSchedule()
+      return data
+    } catch (err) {
+      setAgentMsgType('error')
+      setAgentMsg(err.message || 'Action failed.')
+      return null
+    } finally {
+      setSlotBusy('')
+    }
+  }
+
+  const saveSlotEdit = async (slot) => {
+    const edit = slotEdits[slot.id] || {}
+    await runSlotAction('slot_update', { id: slot.id, target: edit.target, slot_date: edit.date, time: edit.time, custom_topic: edit.custom_topic || '', category: edit.category || '' }, `save-${slot.id}`)
+  }
+
+  const approveSlot = async (slot) => { await runSlotAction('slot_approve', { id: slot.id }, `approve-${slot.id}`) }
+  const skipSlot = async (slot) => { await runSlotAction('slot_skip', { id: slot.id }, `skip-${slot.id}`) }
+  const prepareSlot = async (slot) => { await runSlotAction('slot_prepare', { id: slot.id }, `prepare-${slot.id}`) }
+  const postNowSlot = async (slot) => { await runSlotAction('slot_post_now', { id: slot.id }, `postnow-${slot.id}`) }
 
   const openImagePicker = async (post, customQuery = '') => {
     if (!post?.id) return
@@ -670,11 +748,13 @@ export default function AutoBlog({ notify }) {
   const agentDirty = useMemo(() => JSON.stringify({
     enabled: !!agent.enabled, mode: agent.mode, run_hour: Number(agent.run_hour), categories: agent.categories || [], language: agent.language,
     blogger_enabled: !!agent.blogger_enabled, blogger_mode: agent.blogger_mode, blogger_draft: !!agent.blogger_draft,
-    use_serpapi: !!agent.use_serpapi, extra_instructions: agent.extra_instructions || '', image_style: agent.image_style || 'illustration', allow_people: !!agent.allow_people
+    use_serpapi: !!agent.use_serpapi, extra_instructions: agent.extra_instructions || '', image_style: agent.image_style || 'illustration', allow_people: !!agent.allow_people,
+    start_date: agent.start_date || '', publish_time: agent.publish_time || '09:00', interval_days: Number(agent.interval_days || 1), pattern: agent.pattern || [], lead_hours: Number(agent.lead_hours || 3), paused: !!agent.paused
   }) !== JSON.stringify({
     enabled: !!agentBase.enabled, mode: agentBase.mode, run_hour: Number(agentBase.run_hour), categories: agentBase.categories || [], language: agentBase.language,
     blogger_enabled: !!agentBase.blogger_enabled, blogger_mode: agentBase.blogger_mode, blogger_draft: !!agentBase.blogger_draft,
-    use_serpapi: !!agentBase.use_serpapi, extra_instructions: agentBase.extra_instructions || '', image_style: agentBase.image_style || 'illustration', allow_people: !!agentBase.allow_people
+    use_serpapi: !!agentBase.use_serpapi, extra_instructions: agentBase.extra_instructions || '', image_style: agentBase.image_style || 'illustration', allow_people: !!agentBase.allow_people,
+    start_date: agentBase.start_date || '', publish_time: agentBase.publish_time || '09:00', interval_days: Number(agentBase.interval_days || 1), pattern: agentBase.pattern || [], lead_hours: Number(agentBase.lead_hours || 3), paused: !!agentBase.paused
   }), [agent, agentBase])
 
   const pendingAgentPosts = useMemo(() => {
@@ -828,6 +908,12 @@ export default function AutoBlog({ notify }) {
         extra_instructions: (agent.extra_instructions || '').trim() || null,
         image_style: ['illustration', 'photo', 'any'].includes(agent.image_style) ? agent.image_style : 'illustration',
         allow_people: !!agent.allow_people,
+        start_date: agent.start_date || null,
+        publish_time: agent.publish_time || '09:00',
+        interval_days: Math.max(1, Math.min(30, Number(agent.interval_days) || 1)),
+        pattern: Array.isArray(agent.pattern) && agent.pattern.length ? agent.pattern : ['portfolio', 'blogger'],
+        lead_hours: Math.max(1, Math.min(24, Number(agent.lead_hours) || 3)),
+        paused: !!agent.paused,
         updated_at: new Date().toISOString(),
       }
       if (!payload.categories.length) { notify('Add at least 1 category.', 'error'); return }
@@ -1428,7 +1514,122 @@ export default function AutoBlog({ notify }) {
       {error && <ErrorBanner message={error} onRetry={() => load()}/>}
 
       <div className="auto-blog-top">
-        <FormCard title="Blog identity" description="Shown on the public /blog page and used by the AI as context.">
+              <FormCard
+        title="Schedule (exact time, IST)"
+        description="One post per day. Plan creates next 14 days. Prepare runs 3 hours before (default). Portfolio goes live at scheduled time; Blogger posts at exact time."
+        actions={<div className="auto-inline-row"><button type="button" className="button ghost" onClick={() => runSlotAction('plan', { days: 14 }, 'plan')} disabled={!!slotBusy || agentBusy!==''}>{slotBusy==='plan' ? <span className="btn-spinner" aria-hidden="true"/> : <RefreshCw className="icon-16" aria-hidden="true"/>}<span>Plan 14 days</span></button><button type="button" className="button ghost" onClick={refreshSchedule} disabled={!!slotBusy}><RefreshCw className="icon-16" aria-hidden="true"/><span>Refresh</span></button></div>}
+      >
+        <div className="auto-agent-grid">
+          <FormGrid>
+            <Field label="Start date" htmlFor="sch-start"><Input id="sch-start" type="date" value={agent.start_date || ''} onChange={e => setAgentField('start_date', e.target.value)} /></Field>
+            <Field label="Time (India time)" htmlFor="sch-time"><Input id="sch-time" type="time" value={agent.publish_time || '09:00'} onChange={e => setAgentField('publish_time', e.target.value)} /></Field>
+          </FormGrid>
+          <FormGrid>
+            <Field label="Repeat every (days)" htmlFor="sch-interval"><Input id="sch-interval" type="number" min="1" max="30" value={agent.interval_days} onChange={e => setAgentField('interval_days', Number(e.target.value || 1))} /></Field>
+            <Field label="Preparation lead (hours)" htmlFor="sch-lead"><Input id="sch-lead" type="number" min="1" max="24" value={agent.lead_hours} onChange={e => setAgentField('lead_hours', Number(e.target.value || 3))} /></Field>
+          </FormGrid>
+          <FormGrid>
+            <Field label="Pattern" htmlFor="sch-pattern">
+              <Select id="sch-pattern" value={(agent.pattern || []).join(',')} onChange={e => setAgentField('pattern', e.target.value.split(',').filter(Boolean))}>
+                <option value="portfolio,blogger">Alternate: Portfolio / Blogger</option>
+                <option value="portfolio">Portfolio only</option>
+                <option value="blogger">Blogger only</option>
+                <option value="both">Both every day</option>
+                <option value="portfolio,blogger,both">Portfolio / Blogger / Both</option>
+              </Select>
+            </Field>
+            <Field label="Mode" htmlFor="sch-mode">
+              <Select id="sch-mode" value={agent.mode} onChange={e => setAgentField('mode', e.target.value)}>
+                <option value="review">Review (approve before schedule)</option>
+                <option value="auto">Auto (publish if checks pass)</option>
+              </Select>
+            </Field>
+          </FormGrid>
+          <div className="auto-agent-options">
+            <label className="toggle">
+              <input type="checkbox" checked={!!agent.enabled} onChange={e => setAgentField('enabled', e.target.checked)}/>
+              <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
+              <span className="toggle-label">Scheduler enabled</span>
+            </label>
+            <label className="toggle">
+              <input type="checkbox" checked={!!agent.paused} onChange={e => setAgentField('paused', e.target.checked)}/>
+              <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
+              <span className="toggle-label">Pause (no prepare/publish)</span>
+            </label>
+          </div>
+          <div className="auto-agent-actions">
+            <button type="button" className="button primary" onClick={async()=>{ await saveAgentSettings(); await runSlotAction('plan', {days:14}, 'plan'); }} disabled={agentBusy !== '' || !!slotBusy}>
+              {(agentBusy === 'save' || slotBusy === 'plan') ? <span className="btn-spinner" aria-hidden="true"/> : <Check className="icon-16" aria-hidden="true"/>}
+              <span>Save schedule + plan</span>
+            </button>
+            <p className="muted small">Save writes settings. Plan creates missing future slots (never changes preparing/ready/published).</p>
+          </div>
+          {(() => {
+            const next = slots.find(s => ['planned','preparing','needs_approval','ready'].includes(s.status) && s.scheduled_at)
+            if (!next) return <p className="muted small">Next post: no upcoming slot.</p>
+            return <p className="auto-agent-meta"><strong>Next post:</strong> {formatDateTime(next.scheduled_at)} on <strong>{TARGET_LABELS[next.target] || next.target}</strong> ({next.status})</p>
+          })()}
+        </div>
+      </FormCard>
+
+      <FormCard
+        title="Calendar (next slots)"
+        description="Edit planned slots. Slots needing approval are highlighted. 'Post now' publishes immediately."
+      >
+        {slotsLoading ? <Spinner label="Loading slots..." /> : slots.length === 0 ? (
+          <EmptyState icon="file" title="No slots yet" description="Set start date/time, save schedule, then click Plan 14 days." />
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead><tr><th>Date (IST)</th><th>Destination</th><th>Category</th><th>Status</th><th>Custom topic</th><th>Actions</th></tr></thead>
+              <tbody>
+                {slots.map(slot => {
+                  const edit = slotEdits[slot.id] || { target: slot.target, date: slot.slot_date || '', time: utcIsoToIstInput(slot.scheduled_at).time || (agent.publish_time || '09:00'), custom_topic: slot.custom_topic || '', category: slot.category || '' }
+                  const needs = slot.status === 'needs_approval' || slot.status === 'failed'
+                  return (
+                    <tr key={slot.id} style={needs ? { background: 'rgba(245,158,11,0.08)' } : undefined}>
+                      <td>
+                        <div className="auto-topic-cell">
+                          <strong>{slot.slot_date || '—'}</strong>
+                          <span className="muted small">{formatDateTime(slot.scheduled_at)}</span>
+                        </div>
+                      </td>
+                      <td><span className={`status-pill ${TARGET_CLASS[edit.target] || 'muted'}`}>{TARGET_LABELS[edit.target] || edit.target}</span></td>
+                      <td className="muted small">{slot.category || '—'}</td>
+                      <td><span className={`status-pill ${slot.status === 'published' ? 'success' : slot.status === 'ready' ? 'info' : slot.status === 'needs_approval' ? 'warning' : slot.status === 'failed' ? 'danger' : slot.status === 'preparing' ? 'info' : 'muted'}`}>{slot.status}</span>{slot.message ? <div className="muted small" style={{marginTop:4,maxWidth:260}}>{slot.message}</div> : null}</td>
+                      <td className="muted small" style={{maxWidth:220}}>{slot.custom_topic || '—'}</td>
+                      <td>
+                        <div className="auto-post-card-actions" style={{gap:6,flexWrap:'wrap'}}>
+                          <details>
+                            <summary className="button ghost small" style={{listStyle:'none',cursor:'pointer'}}>Edit</summary>
+                            <div style={{display:'grid',gap:6,marginTop:8,minWidth:220}}>
+                              <Select value={edit.target} onChange={e => setSlotEdits(p => ({ ...p, [slot.id]: { ...edit, target: e.target.value } }))}>
+                                <option value="portfolio">Portfolio</option><option value="blogger">Blogger</option><option value="both">Both</option>
+                              </Select>
+                              <Input type="date" value={edit.date} onChange={e => setSlotEdits(p => ({ ...p, [slot.id]: { ...edit, date: e.target.value } }))} />
+                              <Input type="time" value={edit.time} onChange={e => setSlotEdits(p => ({ ...p, [slot.id]: { ...edit, time: e.target.value } }))} />
+                              <Input value={edit.category} onChange={e => setSlotEdits(p => ({ ...p, [slot.id]: { ...edit, category: e.target.value } }))} placeholder="Category" />
+                              <Input value={edit.custom_topic} onChange={e => setSlotEdits(p => ({ ...p, [slot.id]: { ...edit, custom_topic: e.target.value } }))} placeholder="Custom topic (optional)" />
+                              <button type="button" className="button secondary small" disabled={slotBusy===`save-${slot.id}` || ['preparing','ready','published'].includes(slot.status)} onClick={() => saveSlotEdit(slot)}>{slotBusy===`save-${slot.id}`?'Saving...':'Save slot'}</button>
+                            </div>
+                          </details>
+                          {!['published','skipped'].includes(slot.status) && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => skipSlot(slot)}>Skip</button>}
+                          {['planned','failed','needs_approval','skipped'].includes(slot.status) && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => prepareSlot(slot)}>{slotBusy===`prepare-${slot.id}`?'...':'Prepare now'}</button>}
+                          {slot.status === 'needs_approval' && <button type="button" className="button small" disabled={!!slotBusy} onClick={() => approveSlot(slot)}>{slotBusy===`approve-${slot.id}`?'...':'Approve'}</button>}
+                          {['needs_approval','ready','failed'].includes(slot.status) && slot.post_id && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => postNowSlot(slot)}>{slotBusy===`postnow-${slot.id}`?'...':'Post now'}</button>}
+                          {slot.post_id && <button type="button" className="button ghost small" onClick={() => { const p = posts.find(x=>x.id===slot.post_id); if (p) openEditor(p); else { loadPosts(false).then(()=>{ const pp = (posts||[]).find(x=>x.id===slot.post_id); if (pp) openEditor(pp); else notify('Post not loaded yet. Refresh posts.', 'error') }) } }}>Open post</button>}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </FormCard>
+
+<FormCard title="Blog identity" description="Shown on the public /blog page and used by the AI as context.">
           <FormGrid>
             <Field label="Blog name" htmlFor="auto-blog-name">
               <Input id="auto-blog-name" value={identity.blog_name} onChange={e => setIdentity(c => ({ ...c, blog_name: e.target.value }))} placeholder="AI Marketing Notes by Sachin Moun"/>
