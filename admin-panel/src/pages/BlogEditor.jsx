@@ -24,6 +24,7 @@ import {
   Plus,
   Quote,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
   Unlock,
@@ -101,6 +102,8 @@ const blank = {
   content_html: '',
   cover_image_url: '',
   cover_alt: '',
+  image_credit: '',
+  cover_source_id: '',
   category: '',
   tags: [],
   status: 'draft',
@@ -161,6 +164,8 @@ function rowToForm(row) {
     content_html: row.content_html || '',
     cover_image_url: row.cover_image_url || '',
     cover_alt: row.cover_alt || '',
+    image_credit: row.image_credit || '',
+    cover_source_id: row.cover_source_id || '',
     category: row.category || '',
     tags: Array.isArray(row.tags) ? row.tags : [],
     status: row.status === 'published' ? 'published' : row.status === 'scheduled' ? 'scheduled' : 'draft',
@@ -387,6 +392,7 @@ export default function BlogEditor({ id, notify }) {
   const [originalSlug, setOriginalSlug] = useState('')
   const [originalStatus, setOriginalStatus] = useState('draft')
   const [outlineTitles, setOutlineTitles] = useState([])
+  const [imagePicker, setImagePicker] = useState({ open: false, loading: false, applyingId: null, query: '', candidates: [], error: '', note: '' })
   const [selectedTitleIndex, setSelectedTitleIndex] = useState(0)
   const [outlineApproved, setOutlineApproved] = useState(false)
   const [writeProgress, setWriteProgress] = useState(null)
@@ -801,6 +807,51 @@ export default function BlogEditor({ id, notify }) {
     }
     probe.onerror = () => setImageUrlError('This link does not load as an image')
     probe.src = url
+  }
+
+  const loadImageCandidates = async (customQuery = '') => {
+    if (!id) {
+      setImagePicker(s => ({ ...s, open: true, error: 'Save the post first, then you can pick an image from Pixabay.', candidates: [], loading: false }))
+      return
+    }
+    setImagePicker(s => ({ ...s, open: true, loading: true, error: '', note: '', candidates: [], query: customQuery }))
+    try {
+      const data = await invokeAuthedFunction('auto-blog', {
+        action: 'image_candidates',
+        post_id: id,
+        title: form.title,
+        focus_keyword: form.focus_keyword,
+        category: form.category,
+        query: customQuery || '',
+      })
+      if (!data || data.ok !== true) throw new Error(data?.message || data?.error || 'Could not load image options')
+      const candidates = Array.isArray(data.candidates) ? data.candidates : []
+      setImagePicker(s => ({ ...s, loading: false, candidates, note: data.message || (candidates.length ? '' : 'No good image found. Try different words.'), error: '' }))
+    } catch (err) {
+      setImagePicker(s => ({ ...s, loading: false, error: err.message || 'Could not load image options', candidates: [] }))
+    }
+  }
+
+  const applyImageCandidate = async (candidate) => {
+    if (!id || !candidate?.id) return
+    setImagePicker(s => ({ ...s, applyingId: candidate.id, error: '' }))
+    try {
+      const data = await invokeAuthedFunction('auto-blog', { action: 'image_apply', post_id: id, pixabay_id: candidate.id })
+      if (!data || data.ok !== true) throw new Error(data?.message || data?.error || 'Could not apply image')
+      setForm(current => ({
+        ...current,
+        cover_image_url: data.cover_image_url || current.cover_image_url,
+        cover_alt: data.cover_alt || current.cover_alt,
+        image_credit: data.image_credit || current.image_credit,
+        cover_source_id: data.cover_source_id || current.cover_source_id,
+      }))
+      setImageUrlInput(data.cover_image_url || '')
+      setCoverInfo(null)
+      setImagePicker({ open: false, loading: false, applyingId: null, query: '', candidates: [], error: '', note: '' })
+      notifyRef.current?.('Cover image updated')
+    } catch (err) {
+      setImagePicker(s => ({ ...s, applyingId: null, error: err.message || 'Could not apply image' }))
+    }
   }
 
   const addTag = () => {
@@ -1576,6 +1627,8 @@ export default function BlogEditor({ id, notify }) {
       content_html: contentHtml,
       cover_image_url: form.cover_image_url || null,
       cover_alt: form.cover_alt || null,
+      image_credit: form.image_credit || null,
+      cover_source_id: form.cover_source_id || null,
       category: form.category || null,
       tags: form.tags,
       status: nextStatus,
@@ -2496,7 +2549,7 @@ export default function BlogEditor({ id, notify }) {
             </CollapseCard>
           )}
 
-          <FormCard title="Cover image">
+          <FormCard title="Cover image" actions={<button type="button" className="button ghost small" onClick={() => loadImageCandidates(imagePicker.query || '')} disabled={imagePicker.loading || coverBusy}><Search className="icon-14"/>Find another image</button>}>
             <div className="editor-stack">
               <div className="tabs cover-tabs" role="tablist" aria-label="Cover image source">
                 <button type="button" role="tab" aria-selected={coverTab === 'upload'} className={`tab ${coverTab === 'upload' ? 'active' : ''}`} onClick={() => setCoverTab('upload')}>Upload</button>
@@ -2554,6 +2607,31 @@ export default function BlogEditor({ id, notify }) {
               )}
 
               <input ref={coverInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="file-hidden" onChange={onCoverChange} aria-label="Upload cover image"/>
+
+              {imagePicker.open && (
+                <div className="auto-image-picker">
+                  <div className="auto-inline-row" style={{ marginBottom: 8 }}>
+                    <Input value={imagePicker.query} onChange={e => setImagePicker(s => ({ ...s, query: e.target.value }))} placeholder="Search with my own words (optional)" />
+                    <button type="button" className="button ghost small" onClick={() => loadImageCandidates(imagePicker.query)} disabled={imagePicker.loading}>{imagePicker.loading ? 'Searching...' : 'Search'}</button>
+                    <button type="button" className="button ghost small" onClick={() => setImagePicker({ open: false, loading: false, applyingId: null, query: '', candidates: [], error: '', note: '' })}>Close</button>
+                  </div>
+                  {imagePicker.error && <p className="field-warn">{imagePicker.error}</p>}
+                  {imagePicker.loading ? <p className="muted small">Loading image options...</p> : imagePicker.candidates.length === 0 ? <p className="muted small">{imagePicker.note || 'No good image found. Try different words.'}</p> : (
+                    <div className="auto-image-candidates">
+                      {imagePicker.candidates.map(c => (
+                        <button key={c.id} type="button" className="auto-image-candidate" onClick={() => applyImageCandidate(c)} disabled={!!imagePicker.applyingId}>
+                          <img src={c.thumb_url} alt={c.tags || 'Image option'} loading="lazy" />
+                          <span className="auto-image-candidate-meta">{imagePicker.applyingId === c.id ? 'Applying...' : (c.author || 'Pixabay')}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <p className="muted small">Only the image you click will be saved. Pixabay credit is saved automatically.</p>
+                </div>
+              )}
+
+              {form.image_credit ? <p className="form-hint">Credit: {form.image_credit}</p> : null}
+
               <Field
                 label="Alt text"
                 htmlFor="blog-cover-alt"

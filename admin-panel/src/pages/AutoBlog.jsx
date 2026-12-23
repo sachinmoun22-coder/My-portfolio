@@ -183,7 +183,9 @@ const DEFAULT_AGENT = {
   serp_month: '',
   serp_used: 0,
   last_category_index: 0,
-  extra_instructions: ''
+  extra_instructions: '',
+  image_style: 'illustration',
+  allow_people: false
 }
 
 const STEP_LABELS = {
@@ -273,6 +275,7 @@ function normalizePost(row) {
     target_reader: asText(row.target_reader),
     cover_image_url: asText(row.cover_image_url),
     cover_alt: asText(row.cover_alt),
+    cover_source_id: asText(row.cover_source_id),
     content: asText(row.content),
     content_html: asText(row.content_html),
     faq: cleanFaqItems(row.faq),
@@ -308,6 +311,8 @@ function postSnapshot(form) {
     target_reader: form.target_reader,
     cover_image_url: form.cover_image_url,
     cover_alt: form.cover_alt,
+    image_credit: form.image_credit || '',
+    cover_source_id: form.cover_source_id || '',
     content: form.content,
     faq: cleanFaqItems(form.faq),
     noindex: !!form.noindex,
@@ -451,6 +456,9 @@ export default function AutoBlog({ notify }) {
   const [confirmCloseEditor, setConfirmCloseEditor] = useState(false)
   const editorImageRef = useRef(null)
 
+  const [imagePicker, setImagePicker] = useState({ openFor: '', post: null, candidates: [], loading: false, applyingId: null, query: '', error: '', message: '' })
+  const [repeatedCovers, setRepeatedCovers] = useState({ open: false, loading: false, groups: [], error: '' })
+
   const load = async (showSpinner = true) => {
     if (showSpinner) setLoading(true)
     setError('')
@@ -517,6 +525,8 @@ export default function AutoBlog({ notify }) {
           categories: cats.length ? cats : DEFAULT_AGENT.categories,
           run_hour: Number.isFinite(Number(a.run_hour)) ? Number(a.run_hour) : 9,
           serp_used: Number(a.serp_used || 0),
+          image_style: ['illustration', 'photo', 'any'].includes(a.image_style) ? a.image_style : 'illustration',
+          allow_people: a.allow_people === true,
         }
         setAgent(nextAgent)
         setAgentBase(nextAgent)
@@ -547,6 +557,74 @@ export default function AutoBlog({ notify }) {
       notify(err.message || 'Could not load posts', 'error')
     } finally {
       if (showSpinner) setPostsLoading(false)
+    }
+  }
+
+  const openImagePicker = async (post, customQuery = '') => {
+    if (!post?.id) return
+    setImagePicker({ openFor: post.id, post, candidates: [], loading: true, applyingId: null, query: customQuery, error: '', message: '' })
+    try {
+      const data = await runAutoBlog({
+        action: 'image_candidates',
+        post_id: post.id,
+        title: post.title || '',
+        focus_keyword: post.focus_keyword || '',
+        category: post.category || '',
+        query: customQuery || '',
+      })
+      setImagePicker(current => ({ ...current, openFor: post.id, post, loading: false, candidates: Array.isArray(data.candidates) ? data.candidates : [], message: data.message || '', error: '' }))
+    } catch (err) {
+      setImagePicker(current => ({ ...current, openFor: post.id, post, loading: false, error: err.message || 'Could not load image options', candidates: [] }))
+    }
+  }
+
+  const applyImageCandidate = async (post, candidate) => {
+    if (!post?.id || !candidate?.id) return
+    setImagePicker(current => ({ ...current, applyingId: candidate.id, error: '' }))
+    try {
+      const data = await runAutoBlog({ action: 'image_apply', post_id: post.id, pixabay_id: candidate.id })
+      const patch = {
+        cover_image_url: data.cover_image_url || post.cover_image_url,
+        cover_source_id: data.cover_source_id || String(candidate.id),
+        cover_alt: data.cover_alt || post.cover_alt,
+        image_credit: data.image_credit || post.image_credit,
+      }
+      setPosts(current => current.map(p => p.id === post.id ? { ...p, ...patch } : p))
+      setEditor(current => current?.id === post.id ? { ...current, ...patch } : current)
+      setEditorBase(current => current?.id === post.id ? { ...current, ...patch } : current)
+      setImagePicker(current => ({ ...current, openFor: '', post: null, candidates: [], applyingId: null, message: data.message || 'Image updated' }))
+      notify('Cover image updated')
+    } catch (err) {
+      setImagePicker(current => ({ ...current, applyingId: null, error: err.message || 'Could not apply image' }))
+    }
+  }
+
+  const scanRepeatedCovers = async () => {
+    setRepeatedCovers({ open: true, loading: true, groups: [], error: '' })
+    try {
+      let data = null
+      let error = null
+      ;({ data, error } = await supabase.from('blog_posts').select('id,title,slug,status,cover_image_url,cover_source_id,cover_alt,image_credit,updated_at,category,focus_keyword').order('updated_at', { ascending: false }).limit(500))
+      if (error) {
+        const fallback = await supabase.from('blog_posts').select('id,title,slug,status,cover_image_url,cover_alt,image_credit,updated_at,category,focus_keyword').order('updated_at', { ascending: false }).limit(500)
+        data = fallback.data
+        error = fallback.error
+      }
+      if (error) throw error
+      const rows = data || []
+      const byKey = new Map()
+      for (const row of rows) {
+        const sid = asText(row.cover_source_id).trim()
+        const url = asText(row.cover_image_url).trim()
+        const key = sid ? `id:${sid}` : (url ? `url:${url}` : '')
+        if (!key) continue
+        if (!byKey.has(key)) byKey.set(key, { key, cover_source_id: sid, cover_image_url: url, posts: [] })
+        byKey.get(key).posts.push(row)
+      }
+      const groups = Array.from(byKey.values()).filter(g => g.posts.length > 1).sort((a, b) => b.posts.length - a.posts.length)
+      setRepeatedCovers({ open: true, loading: false, groups, error: '' })
+    } catch (err) {
+      setRepeatedCovers({ open: true, loading: false, groups: [], error: err.message || 'Could not scan covers' })
     }
   }
 
@@ -592,11 +670,11 @@ export default function AutoBlog({ notify }) {
   const agentDirty = useMemo(() => JSON.stringify({
     enabled: !!agent.enabled, mode: agent.mode, run_hour: Number(agent.run_hour), categories: agent.categories || [], language: agent.language,
     blogger_enabled: !!agent.blogger_enabled, blogger_mode: agent.blogger_mode, blogger_draft: !!agent.blogger_draft,
-    use_serpapi: !!agent.use_serpapi, extra_instructions: agent.extra_instructions || ''
+    use_serpapi: !!agent.use_serpapi, extra_instructions: agent.extra_instructions || '', image_style: agent.image_style || 'illustration', allow_people: !!agent.allow_people
   }) !== JSON.stringify({
     enabled: !!agentBase.enabled, mode: agentBase.mode, run_hour: Number(agentBase.run_hour), categories: agentBase.categories || [], language: agentBase.language,
     blogger_enabled: !!agentBase.blogger_enabled, blogger_mode: agentBase.blogger_mode, blogger_draft: !!agentBase.blogger_draft,
-    use_serpapi: !!agentBase.use_serpapi, extra_instructions: agentBase.extra_instructions || ''
+    use_serpapi: !!agentBase.use_serpapi, extra_instructions: agentBase.extra_instructions || '', image_style: agentBase.image_style || 'illustration', allow_people: !!agentBase.allow_people
   }), [agent, agentBase])
 
   const pendingAgentPosts = useMemo(() => {
@@ -748,6 +826,8 @@ export default function AutoBlog({ notify }) {
         blogger_draft: !!agent.blogger_draft,
         use_serpapi: !!agent.use_serpapi,
         extra_instructions: (agent.extra_instructions || '').trim() || null,
+        image_style: ['illustration', 'photo', 'any'].includes(agent.image_style) ? agent.image_style : 'illustration',
+        allow_people: !!agent.allow_people,
         updated_at: new Date().toISOString(),
       }
       if (!payload.categories.length) { notify('Add at least 1 category.', 'error'); return }
@@ -1254,6 +1334,8 @@ export default function AutoBlog({ notify }) {
         target_reader: form.target_reader.trim() || null,
         cover_image_url: form.cover_image_url.trim() || null,
         cover_alt: form.cover_alt.trim() || null,
+        image_credit: form.image_credit?.trim?.() || form.image_credit || null,
+        cover_source_id: form.cover_source_id?.trim?.() || form.cover_source_id || null,
         content: form.content || '',
         faq: cleanFaqItems(form.faq),
         noindex: !!form.noindex,
@@ -1419,6 +1501,21 @@ export default function AutoBlog({ notify }) {
               <Textarea id="agent-extra" rows={3} value={agent.extra_instructions || ''} onChange={e => setAgentField('extra_instructions', e.target.value)} placeholder="Optional extra writing instructions..." />
             </Field>
 
+            <FormGrid>
+              <Field label="Image style" htmlFor="agent-image-style" hint="Illustration preferred gives safer topic-matching covers.">
+                <Select id="agent-image-style" value={agent.image_style || 'illustration'} onChange={e => setAgentField('image_style', e.target.value)}>
+                  <option value="illustration">Illustration preferred</option>
+                  <option value="photo">Photo preferred</option>
+                  <option value="any">Any</option>
+                </Select>
+              </Field>
+              <label className="toggle" style={{ alignSelf: 'end', marginBottom: 8 }}>
+                <input type="checkbox" checked={!!agent.allow_people} onChange={e => setAgentField('allow_people', e.target.checked)}/>
+                <span className="toggle-track" aria-hidden="true"><span className="toggle-thumb"/></span>
+                <span className="toggle-label">Allow people in images</span>
+              </label>
+            </FormGrid>
+
             <div className="auto-agent-options">
               <label className="toggle">
                 <input type="checkbox" checked={!!agent.blogger_enabled} onChange={e => setAgentField('blogger_enabled', e.target.checked)}/>
@@ -1461,6 +1558,10 @@ export default function AutoBlog({ notify }) {
               <button type="button" className="button ghost" onClick={() => runAgentAction('status')} disabled={!!agentBusy}>
                 {agentBusy === 'status' ? <span className="btn-spinner" aria-hidden="true"/> : <RefreshCw className="icon-16" aria-hidden="true"/>}
                 <span>Refresh status</span>
+              </button>
+              <button type="button" className="button ghost" onClick={scanRepeatedCovers} disabled={repeatedCovers.loading}>
+                {repeatedCovers.loading ? <span className="btn-spinner" aria-hidden="true"/> : <AlertTriangle className="icon-16" aria-hidden="true"/>}
+                <span>Find repeated covers</span>
               </button>
             </div>
             {agentMsg && <p className={`auto-agent-msg ${agentMsgType === 'error' ? 'error' : 'ok'}`} role="status">{agentMsg}</p>}
@@ -1666,9 +1767,31 @@ export default function AutoBlog({ notify }) {
                     )}
                     <div className="auto-approval-actions">
                       <button type="button" className="button ghost small" onClick={() => openEditor(post)}><Pencil className="icon-14" aria-hidden="true"/> Open in editor</button>
+                      <button type="button" className="button ghost small" onClick={() => openImagePicker(post)} disabled={imagePicker.loading && imagePicker.openFor === post.id}>{imagePicker.loading && imagePicker.openFor === post.id ? <span className="btn-spinner" aria-hidden="true"/> : <Search className="icon-14" aria-hidden="true"/>} Find another image</button>
                       <button type="button" className="button small" onClick={() => approveAgentPost(post)} disabled={!!agentBusy}><Check className="icon-14" aria-hidden="true"/> Approve</button>
                       <button type="button" className="button ghost danger small" onClick={() => rejectAgentPost(post)} disabled={!!agentBusy}><Trash2 className="icon-14" aria-hidden="true"/> Reject</button>
                     </div>
+                    {imagePicker.openFor === post.id && (
+                      <div className="auto-image-picker">
+                        <div className="auto-inline-row" style={{ marginBottom: 8 }}>
+                          <Input value={imagePicker.query} onChange={e => setImagePicker(c => ({ ...c, query: e.target.value }))} placeholder="Search with my own words (optional)" />
+                          <button type="button" className="button ghost small" onClick={() => openImagePicker(post, imagePicker.query)} disabled={imagePicker.loading}>{imagePicker.loading ? 'Searching...' : 'Search'}</button>
+                          <button type="button" className="button ghost small" onClick={() => setImagePicker({ openFor: '', post: null, candidates: [], loading: false, applyingId: null, query: '', error: '', message: '' })}>Close</button>
+                        </div>
+                        {imagePicker.error && <p className="field-warn">{imagePicker.error}</p>}
+                        {imagePicker.loading ? <p className="muted small">Loading image options...</p> : imagePicker.candidates.length === 0 ? <p className="muted small">No good image found. Try different words.</p> : (
+                          <div className="auto-image-candidates">
+                            {imagePicker.candidates.map(c => (
+                              <button key={c.id} type="button" className="auto-image-candidate" onClick={() => applyImageCandidate(post, c)} disabled={!!imagePicker.applyingId}>
+                                <img src={c.thumb_url} alt={c.tags || 'Image option'} loading="lazy" />
+                                <span className="auto-image-candidate-meta">{imagePicker.applyingId === c.id ? 'Applying...' : (c.author || 'Pixabay')}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <p className="muted small">Only the image you click will be saved. Pixabay credit is saved automatically.</p>
+                      </div>
+                    )}
                   </div>
                 </div>
               )
@@ -1714,6 +1837,62 @@ export default function AutoBlog({ notify }) {
           </div>
         )}
       </FormCard>
+
+      {repeatedCovers.open && (
+        <FormCard title="Repeated cover images" description="Posts sharing the same Pixabay image or same cover URL." actions={<button type="button" className="button ghost small" onClick={() => setRepeatedCovers({ open: false, loading: false, groups: [], error: '' })}>Close</button>}>
+          {repeatedCovers.error && <p className="field-warn">{repeatedCovers.error}</p>}
+          {repeatedCovers.loading ? <p className="muted small">Scanning posts...</p> : repeatedCovers.groups.length === 0 ? (
+            <p className="muted small">No repeated covers found.</p>
+          ) : (
+            <div className="auto-repeat-list">
+              {repeatedCovers.groups.map(group => (
+                <div key={group.key} className="auto-repeat-group">
+                  <div className="auto-repeat-head">
+                    {group.cover_image_url ? <img src={group.cover_image_url} alt="Repeated cover" className="auto-repeat-thumb" loading="lazy" /> : <div className="auto-repeat-thumb placeholder" />}
+                    <div>
+                      <strong>{group.posts.length} posts share this cover</strong>
+                      <p className="muted small">{group.cover_source_id ? `Pixabay ID: ${group.cover_source_id}` : group.cover_image_url}</p>
+                    </div>
+                  </div>
+                  <div className="auto-repeat-posts">
+                    {group.posts.map(p => (
+                      <div key={p.id} className="auto-repeat-post-row">
+                        <span className="auto-repeat-post-title">{p.title || p.slug || p.id}</span>
+                        <div className="auto-inline-row">
+                          <span className={`status-pill ${p.status === 'published' ? 'success' : p.status === 'draft' ? 'warning' : 'muted'}`}>{p.status || 'draft'}</span>
+                          <button type="button" className="button ghost small" onClick={() => openImagePicker(p)} disabled={imagePicker.loading && imagePicker.openFor === p.id}>Find another image</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+          {imagePicker.openFor && repeatedCovers.groups.some(g => g.posts.some(p => p.id === imagePicker.openFor)) && imagePicker.post && (
+            <div className="auto-image-picker" style={{ marginTop: 12 }}>
+              <p className="muted small" style={{ marginBottom: 8 }}>Picking image for: <strong>{imagePicker.post.title || imagePicker.post.slug}</strong></p>
+              <div className="auto-inline-row" style={{ marginBottom: 8 }}>
+                <Input value={imagePicker.query} onChange={e => setImagePicker(c => ({ ...c, query: e.target.value }))} placeholder="Search with my own words (optional)" />
+                <button type="button" className="button ghost small" onClick={() => openImagePicker(imagePicker.post, imagePicker.query)} disabled={imagePicker.loading}>{imagePicker.loading ? 'Searching...' : 'Search'}</button>
+                <button type="button" className="button ghost small" onClick={() => setImagePicker({ openFor: '', post: null, candidates: [], loading: false, applyingId: null, query: '', error: '', message: '' })}>Close</button>
+              </div>
+              {imagePicker.error && <p className="field-warn">{imagePicker.error}</p>}
+              {imagePicker.loading ? <p className="muted small">Loading image options...</p> : imagePicker.candidates.length === 0 ? <p className="muted small">No good image found. Try different words.</p> : (
+                <div className="auto-image-candidates">
+                  {imagePicker.candidates.map(c => (
+                    <button key={c.id} type="button" className="auto-image-candidate" onClick={() => applyImageCandidate(imagePicker.post, c)} disabled={!!imagePicker.applyingId}>
+                      <img src={c.thumb_url} alt={c.tags || 'Image option'} loading="lazy" />
+                      <span className="auto-image-candidate-meta">{imagePicker.applyingId === c.id ? 'Applying...' : (c.author || 'Pixabay')}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <p className="muted small">Only the image you click will be saved.</p>
+            </div>
+          )}
+        </FormCard>
+      )}
 
       <FormCard title="Run log (legacy queue)" description="Latest old queue automation runs.">
         {runs.length === 0 ? (

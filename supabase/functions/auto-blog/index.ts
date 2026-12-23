@@ -18,6 +18,18 @@ const DEFAULT_MODELS: Record<string, string> = {
   anthropic: 'claude-3-5-sonnet-latest',
 }
 
+const PEOPLE_TAG_WORDS = new Set(['woman','women','girl','girls','man','men','boy','boys','people','person','portrait','face','faces','model','models','fashion','beauty','lady','ladies','couple','couples','child','children','kid','kids','baby','babies','sexy','bride','groom'])
+const PEOPLE_QUERY_WORDS = ['woman','women','girl','man','men','boy','people','person','portrait','face','model','fashion','beauty','lady','couple','child','kid','baby','sexy']
+const AI_TECH_TAG_WORDS = new Set(['ai','artificial','intelligence','robot','robotics','technology','tech','digital','computer','computers','network','networking','data','code','coding','programming','programmer','software','developer','cyber','futuristic','chip','chips','circuit','algorithm','algorithms','machine','learning','automation','analytics','seo','marketing','internet','laptop','app','apps','mobile','web','cloud','server','database','analytics'])
+const DEFAULT_IMAGE_QUERIES = ['artificial intelligence', 'robot', 'neural network', 'digital technology', 'futuristic technology', 'data analytics', 'laptop code', 'social media marketing']
+const PIXABAY_CACHE_TTL_MS = 24 * 60 * 60 * 1000
+const PIXABAY_RATE_WINDOW_MS = 60 * 1000
+const PIXABAY_RATE_LIMIT = 95
+const pixabaySearchCache = new Map<string, { at: number; hits: any[] }>()
+let pixabayRateWindowStart = 0
+let pixabayRateCount = 0
+
+
 function json(body: Json, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -427,6 +439,8 @@ type Settings = {
   serp_used: number
   last_category_index: number
   extra_instructions: string | null
+  image_style: 'illustration' | 'photo' | 'any'
+  allow_people: boolean
 }
 
 type RunRow = {
@@ -455,6 +469,7 @@ function normalizeSettings(row: any): Settings {
   }
   if (!cats.length) cats = DEFAULT_CATEGORIES
   const mode = row?.mode === 'auto' ? 'auto' : 'review'
+  const imageStyle = ['illustration', 'photo', 'any'].includes(str(row?.image_style)) ? str(row?.image_style) as 'illustration' | 'photo' | 'any' : 'illustration'
   return {
     id: 1,
     enabled: !!row?.enabled,
@@ -470,6 +485,8 @@ function normalizeSettings(row: any): Settings {
     serp_used: Math.max(0, asInt(row?.serp_used, 0)),
     last_category_index: asInt(row?.last_category_index, 0),
     extra_instructions: str(row?.extra_instructions) || null,
+    image_style: imageStyle,
+    allow_people: row?.allow_people === true,
   }
 }
 
@@ -607,39 +624,288 @@ function pickSerpOrganic(data: any): SerpItem[] {
 }
 
 // ---------- Pixabay + Storage ----------
-type PixabayPick = { imageUrl: string; pageUrl: string; user: string; width: number }
+type PixabayPick = {
+  id: number
+  imageUrl: string
+  pageUrl: string
+  user: string
+  width: number
+  height: number
+  tags: string[]
+  score: number
+  previewURL: string
+  webformatURL: string
+  likes: number
+  downloads: number
+}
 
-async function pickPixabay(query: string, categoryFallback: string): Promise<{ pick: PixabayPick | null; note: string }> {
-  const key = Deno.env.get('PIXABAY_KEY') || ''
-  if (!key) return { pick: null, note: 'PIXABAY_KEY missing; no image.' }
-  const tryQ = [query, categoryFallback].map((s) => str(s)).filter(Boolean)
+function splitTags(value: unknown): string[] {
+  return str(value).toLowerCase().split(/[^a-z0-9]+/).map((t) => t.trim()).filter(Boolean)
+}
+
+function hasPeopleTag(tags: string[]): boolean {
+  return tags.some((t) => PEOPLE_TAG_WORDS.has(t))
+}
+
+function cleanImageQueries(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : str(value).split(',')
+  const out: string[] = []
   const seen = new Set<string>()
-  for (const q of tryQ) {
-    const k = q.toLowerCase()
-    if (seen.has(k)) continue
-    seen.add(k)
-    const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent(q)}&image_type=photo&orientation=horizontal&safesearch=true&per_page=10&order=popular`
-    const res = await fetch(url)
-    const data = await readJson(res)
-    if (!res.ok) {
-      const msg = str((data as any)?.error) || `Pixabay error (${res.status})`
-      throw new Error(msg)
+  for (const item of raw) {
+    const q = str(item).toLowerCase().replace(/[^a-z0-9\s-]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!q) continue
+    const words = q.split(' ').filter(Boolean).filter((w) => !PEOPLE_QUERY_WORDS.includes(w))
+    const cleaned = words.slice(0, 4).join(' ').trim()
+    if (!cleaned || seen.has(cleaned)) continue
+    seen.add(cleaned)
+    out.push(cleaned)
+    if (out.length >= 4) break
+  }
+  return out
+}
+
+function titleKeywords(title: unknown, focus: unknown): string[] {
+  const stop = new Set(['a','an','the','of','to','in','on','for','and','is','are','with','at','by','from','how','what','why','your','you','can','this','that','simple','guide','beginner','beginners'])
+  const words = `${str(title)} ${str(focus)}`.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter((w) => w.length >= 3 && !stop.has(w))
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const w of words) { if (seen.has(w)) continue; seen.add(w); out.push(w); if (out.length >= 8) break }
+  return out
+}
+
+function categoryHints(category: unknown): string[] {
+  const c = str(category).toLowerCase()
+  if (c.includes('ai')) return ['artificial intelligence', 'robot', 'neural network', 'machine learning']
+  if (c.includes('digital') || c.includes('marketing') || c.includes('seo')) return ['digital marketing', 'seo', 'analytics', 'social media marketing']
+  if (c.includes('vibe') || c.includes('coding') || c.includes('program')) return ['coding', 'programming', 'laptop code', 'software development']
+  return ['digital technology', 'computer', 'technology']
+}
+
+function buildImageQueries(state: Json): string[] {
+  const fromAi = cleanImageQueries(state.image_queries)
+  const fromSingle = cleanImageQueries(state.image_query)
+  const hints = categoryHints(state.category)
+  const title = titleKeywords(state.title, state.focus_keyword).slice(0, 2).join(' ')
+  const all = [...fromAi, ...fromSingle, ...hints, ...(title ? [title] : []), ...DEFAULT_IMAGE_QUERIES]
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const q of all) {
+    const clean = str(q).toLowerCase().replace(/\s+/g, ' ').trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+    if (out.length >= 8) break
+  }
+  return out.length ? out : DEFAULT_IMAGE_QUERIES.slice(0, 4)
+}
+
+function pixabayIdFromUrl(value: unknown): string {
+  const m = str(value).match(/-(\d+)(?:\/?(?:\?.*)?)?$/)
+  return m ? m[1] : ''
+}
+
+function scorePixabayHit(hit: any, title: unknown, focus: unknown): { score: number; tags: string[] } {
+  const tags = splitTags(hit?.tags)
+  const keywords = titleKeywords(title, focus)
+  let score = 0
+  for (const t of tags) if (AI_TECH_TAG_WORDS.has(t)) score += 3
+  for (const kw of keywords) if (tags.includes(kw)) score += 2
+  const type = str(hit?.type).toLowerCase()
+  if (type === 'illustration' || type === 'vector' || type === 'vector/svg') score += 1
+  if (Number(hit?.imageWidth || 0) >= 1280) score += 1
+  score += Math.min(1, Math.floor(Number(hit?.likes || 0) / 200))
+  score += Math.min(1, Math.floor(Number(hit?.downloads || 0) / 5000))
+  return { score, tags }
+}
+
+async function reservePixabaySlot(): Promise<void> {
+  const now = Date.now()
+  if (!pixabayRateWindowStart || now - pixabayRateWindowStart >= PIXABAY_RATE_WINDOW_MS) {
+    pixabayRateWindowStart = now
+    pixabayRateCount = 0
+  }
+  if (pixabayRateCount >= PIXABAY_RATE_LIMIT) {
+    const wait = Math.max(250, PIXABAY_RATE_WINDOW_MS - (now - pixabayRateWindowStart) + 250)
+    await sleep(wait)
+    pixabayRateWindowStart = Date.now()
+    pixabayRateCount = 0
+  }
+  pixabayRateCount += 1
+}
+
+async function pixabaySearch(params: { q: string; category?: string; imageType?: string; page?: number }): Promise<any[]> {
+  const key = Deno.env.get('PIXABAY_KEY') || ''
+  if (!key) throw new Error('PIXABAY_KEY missing.')
+  const cacheKey = JSON.stringify({ q: params.q.toLowerCase(), category: params.category || '', imageType: params.imageType || 'all', page: params.page || 1 })
+  const cached = pixabaySearchCache.get(cacheKey)
+  if (cached && (Date.now() - cached.at) < PIXABAY_CACHE_TTL_MS) return cached.hits
+  await reservePixabaySlot()
+  const u = new URL('https://pixabay.com/api/')
+  u.searchParams.set('key', key)
+  u.searchParams.set('q', params.q)
+  u.searchParams.set('orientation', 'horizontal')
+  u.searchParams.set('safesearch', 'true')
+  u.searchParams.set('min_width', '1000')
+  u.searchParams.set('per_page', '30')
+  u.searchParams.set('order', 'popular')
+  u.searchParams.set('page', String(params.page || 1))
+  if (params.category) u.searchParams.set('category', params.category)
+  if (params.imageType) u.searchParams.set('image_type', params.imageType)
+  const res = await fetch(u.toString())
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data as any)?.error) || `Pixabay error (${res.status})`
+    throw new Error(msg)
+  }
+  const hits = Array.isArray((data as any)?.hits) ? (data as any).hits : []
+  pixabaySearchCache.set(cacheKey, { at: Date.now(), hits })
+  return hits
+}
+
+async function getUsedPixabayIds(): Promise<Set<string>> {
+  const ids = new Set<string>()
+  try {
+    const rows = await sbGetRows('used_images', 'select=source,source_id&source=eq.pixabay&limit=2000')
+    for (const r of rows) { const id = str(r?.source_id); if (id) ids.add(id) }
+  } catch { /* table may be missing in older env */ }
+  try {
+    const posts = await sbGetRows('blog_posts', 'select=cover_source_id,image_credit,cover_image_url&order=created_at.desc&limit=500')
+    for (const p of posts) {
+      const sid = str(p?.cover_source_id); if (sid) ids.add(sid)
+      const fromCredit = pixabayIdFromUrl(p?.image_credit)
+      const fromUrl = pixabayIdFromUrl(p?.cover_image_url)
+      if (fromCredit) ids.add(fromCredit)
+      if (fromUrl) ids.add(fromUrl)
     }
-    const hits = Array.isArray((data as any)?.hits) ? (data as any).hits : []
-    const hit = hits.find((h: any) => Number(h?.imageWidth || 0) >= 1000 && str(h?.largeImageURL))
-    if (hit) {
-      return {
-        pick: {
-          imageUrl: str(hit.largeImageURL),
-          pageUrl: str(hit.pageURL),
-          user: str(hit.user) || 'Pixabay',
-          width: Number(hit.imageWidth || 0),
-        },
-        note: `Pixabay image found for "${q}".`,
+  } catch { /* ignore */ }
+  return ids
+}
+
+async function isPixabayIdUsed(id: string): Promise<boolean> {
+  const clean = str(id)
+  if (!clean) return false
+  const used = await getUsedPixabayIds()
+  return used.has(clean)
+}
+
+function makePixabayPick(hit: any, title: unknown, focus: unknown): PixabayPick | null {
+  const id = Number(hit?.id || 0)
+  const imageUrl = str(hit?.largeImageURL)
+  const pageUrl = str(hit?.pageURL)
+  if (!id || !imageUrl || !pageUrl) return null
+  const { score, tags } = scorePixabayHit(hit, title, focus)
+  return {
+    id,
+    imageUrl,
+    pageUrl,
+    user: str(hit?.user) || 'Pixabay',
+    width: Number(hit?.imageWidth || 0),
+    height: Number(hit?.imageHeight || 0),
+    tags,
+    score,
+    previewURL: str(hit?.previewURL) || str(hit?.webformatURL) || imageUrl,
+    webformatURL: str(hit?.webformatURL) || str(hit?.largeImageURL) || imageUrl,
+    likes: Number(hit?.likes || 0),
+    downloads: Number(hit?.downloads || 0),
+  }
+}
+
+async function findBestPixabayImage(opts: {
+  queries: string[]
+  category: string
+  title: string
+  focusKeyword: string
+  imageStyle: 'illustration' | 'photo' | 'any'
+  allowPeople: boolean
+  disallowIds?: Set<string>
+  minScore?: number
+  limit?: number
+}): Promise<{ picks: PixabayPick[]; tried: string[]; note: string }> {
+  const tried: string[] = []
+  const disallow = opts.disallowIds || new Set<string>()
+  const minScore = Number.isFinite(opts.minScore) ? Number(opts.minScore) : 3
+  const maxPicks = Math.max(1, Math.min(12, opts.limit || 1))
+  const found: PixabayPick[] = []
+  const seenIds = new Set<number>()
+
+  const c = str(opts.category).toLowerCase()
+  const catA: string = 'computer'
+  const catB: string = (c.includes('digital') || c.includes('marketing') || c.includes('seo')) ? 'business' : 'science'
+  const catC: string = catB === 'business' ? 'science' : 'business'
+
+  const style = opts.imageStyle || 'illustration'
+  const preferredTypes: Array<string | undefined> = style === 'photo' ? ['photo'] : style === 'any' ? ['all'] : ['illustration', 'vector', 'all']
+  const passes: Array<{ category?: string; imageType?: string; label: string }> = []
+  const pushPass = (category: string | undefined, imageType: string | undefined, label: string) => {
+    const key = `${category || 'none'}|${imageType || 'all'}|${label}`
+    if (passes.some((p) => `${p.category || 'none'}|${p.imageType || 'all'}` === key)) return
+    passes.push({ category, imageType, label })
+  }
+  // (a) category=computer with image_type per settings (illustration first)
+  for (const t of preferredTypes) pushPass(catA, t, 'a')
+  // (b) category=business (for marketing topics) or science
+  for (const t of preferredTypes) pushPass(catB, t, 'b')
+  for (const t of preferredTypes) pushPass(catC, t, 'b2')
+  // (c) image_type=photo
+  pushPass(catA, 'photo', 'c')
+  pushPass(catB, 'photo', 'c')
+  pushPass(undefined, 'photo', 'c')
+  // (d) no category
+  for (const t of preferredTypes) pushPass(undefined, t, 'd')
+  pushPass(undefined, 'all', 'd')
+
+  for (const q of (opts.queries.length ? opts.queries : DEFAULT_IMAGE_QUERIES.slice(0, 4))) {
+    for (const pass of passes) {
+      const label = `q="${q}" cat=${pass.category || 'any'} type=${pass.imageType || 'all'}`
+      if (!tried.includes(label)) tried.push(label)
+      let hits: any[] = []
+      try {
+        hits = await pixabaySearch({ q, category: pass.category, imageType: pass.imageType })
+      } catch (err) {
+        if (tried.length >= 24) return { picks: found, tried, note: `Pixabay search failed: ${err instanceof Error ? err.message : 'error'}` }
+        continue
+      }
+      for (const hit of hits) {
+        const pick = makePixabayPick(hit, opts.title, opts.focusKeyword)
+        if (!pick || seenIds.has(pick.id)) continue
+        if (disallow.has(String(pick.id))) continue
+        if (!opts.allowPeople && hasPeopleTag(pick.tags)) continue
+        if (pick.score < minScore) continue
+        seenIds.add(pick.id)
+        found.push(pick)
+        if (found.length >= maxPicks) {
+          found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
+          return { picks: found, tried, note: `Found ${found.length} image candidate(s).` }
+        }
+      }
+      if (tried.length >= 40) {
+        found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
+        return { picks: found, tried, note: found.length ? `Found ${found.length} image candidate(s).` : 'No good image found.' }
       }
     }
   }
-  return { pick: null, note: 'No suitable Pixabay image found.' }
+  found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
+  return { picks: found, tried, note: found.length ? `Found ${found.length} image candidate(s).` : 'No good image found.' }
+}
+
+function buildCoverAltText(title: unknown, focus: unknown, tags: string[], fallback: unknown = ''): string {
+  const picked = tags.filter((t) => AI_TECH_TAG_WORDS.has(t)).slice(0, 4)
+  const focusWords = titleKeywords('', focus).slice(0, 2)
+  const titleWords = titleKeywords(title, '').slice(0, 2)
+  const words = [...picked, ...focusWords, ...titleWords]
+  const uniq: string[] = []
+  const seen = new Set<string>()
+  for (const w of words) {
+    const clean = str(w).toLowerCase().replace(/[^a-z0-9\s]/g, '').trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean); uniq.push(clean)
+    if (uniq.length >= 10) break
+  }
+  let alt = uniq.join(' ')
+  if (countWords(alt) < 5) alt = `${str(focus || title || 'digital technology').toLowerCase()} illustration`
+  if (countWords(alt) < 5) alt = 'digital technology abstract illustration'
+  if (!alt) alt = str(fallback) || 'digital technology illustration'
+  return clamp(alt, 90)
 }
 
 async function downloadImage(url: string): Promise<{ bytes: Uint8Array; contentType: string }> {
@@ -649,17 +915,42 @@ async function downloadImage(url: string): Promise<{ bytes: Uint8Array; contentT
   const ab = await res.arrayBuffer()
   const bytes = new Uint8Array(ab)
   if (bytes.length < 1024) throw new Error('Downloaded image is too small.')
-  // cap ~5MB
   if (bytes.length > 5 * 1024 * 1024) throw new Error('Downloaded image is too large.')
   return { bytes, contentType: ct.includes('png') ? 'image/png' : ct.includes('webp') ? 'image/webp' : 'image/jpeg' }
 }
 
-async function uploadCoverToStorage(slug: string, srcUrl: string): Promise<string> {
+async function uploadCoverToStorage(slug: string, srcUrl: string, pixabayId: number | string): Promise<string> {
   const { bytes, contentType } = await downloadImage(srcUrl)
+  const cleanSlug = seoSlug(slug) || `post-${Date.now().toString(36)}`
+  const suffix = str(pixabayId) || Date.now().toString(36)
   const ext = contentType === 'image/png' ? 'png' : contentType === 'image/webp' ? 'webp' : 'jpg'
-  const path = `blog/auto-${slug || Date.now().toString(36)}.${ext}`
-  await sbUpload('portfolio', path, bytes, contentType)
+  const path = `blog/${cleanSlug}-${suffix}.${ext}`
+  await sbUpload('portfolio', path, bytes, contentType || 'image/jpeg')
   return sbPublicUrl('portfolio', path)
+}
+
+async function recordUsedImage(pick: PixabayPick, postId: string | null, storagePath: string): Promise<void> {
+  try {
+    await sbFetch('/rest/v1/used_images', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Prefer: 'resolution=ignore-duplicates,return=minimal' },
+      body: JSON.stringify({
+        source: 'pixabay',
+        source_id: String(pick.id),
+        page_url: pick.pageUrl,
+        author: pick.user,
+        post_id: postId,
+        storage_path: storagePath,
+        used_at: nowIso(),
+      }),
+    })
+  } catch { /* non-fatal */ }
+}
+
+function storagePathFromPublicUrl(url: string): string {
+  const m = str(url).match(/\/storage\/v1\/object\/public\/portfolio\/(.+)$/)
+  if (!m) return ''
+  try { return decodeURIComponent(m[1]) } catch { return m[1] }
 }
 
 // ---------- content generation (step machine) ----------
@@ -715,8 +1006,8 @@ function topicPrompt(category: string, language: string, research: SerpItem[], r
     researchBlock,
     '',
     'Return JSON with this exact shape:',
-    '{"title":"40-65 char SEO title","focus_keyword":"2-5 words","target_reader":"who this is for","image_query":"1-3 English words for stock photo","research_used":[{"title":"...","snippet":"...","source":"...","link":"...","date":"..."}]}',
-    'Rules: title 40-65 chars. image_query 1-3 English words. research_used must be a subset of the provided research items (empty array if none used). No extra keys.',
+    '{"title":"40-65 char SEO title","focus_keyword":"2-5 words","target_reader":"who this is for","image_query":"1-3 English words for stock photo","image_queries":["specific query","broader query","broader query","broadest query"],"research_used":[{"title":"...","snippet":"...","source":"...","link":"...","date":"..."}]}',
+    'Rules: title 40-65 chars. image_query 1-3 English words. image_queries = 4 English search queries from specific to broad describing TECH or AI visuals that fit this exact article (examples: "artificial intelligence", "robot", "neural network", "digital technology", "futuristic technology", "data analytics", "laptop code", "social media marketing"). Never include people words (woman, man, girl, face, portrait, model). research_used must be a subset of the provided research items (empty array if none used). No extra keys.',
     extra ? `Extra instructions: ${str(extra).slice(0, 300)}` : '',
   ].filter(Boolean).join('\n')
 }
@@ -871,6 +1162,8 @@ async function stepResearch(run: RunRow, settings: Settings): Promise<Json> {
   const focus = clamp(data.focus_keyword, 80) || clamp(title.split(' ').slice(0, 4).join(' '), 80)
   const targetReader = clamp(data.target_reader, 120) || 'Beginners'
   const imageQuery = clamp(data.image_query, 60).split(/\s+/).slice(0, 3).join(' ') || category.split(/\s+/).slice(0, 2).join(' ')
+  const imageQueries = cleanImageQueries((data as any).image_queries)
+  const finalImageQueries = imageQueries.length ? imageQueries : buildImageQueries({ ...state, title, focus_keyword: focus, category, image_query: imageQuery })
 
   const nextState: Json = {
     ...state,
@@ -878,6 +1171,7 @@ async function stepResearch(run: RunRow, settings: Settings): Promise<Json> {
     focus_keyword: focus,
     target_reader: targetReader,
     image_query: imageQuery,
+    image_queries: finalImageQueries,
     research_items: usedResearch,
     research_note: researchNote,
     serp_calls: serpCalls,
@@ -1038,44 +1332,70 @@ function defaultFaq(title: string, keyword: string): Array<{ q: string; a: strin
 
 async function stepImage(run: RunRow, settings: Settings): Promise<Json> {
   const state = (run.state || {}) as Json
-  const query = str(state.image_query) || str(state.category) || 'digital marketing'
+  const queries = buildImageQueries(state)
+  const usedIds = await getUsedPixabayIds()
   let image: PixabayPick | null = null
   let note = ''
+  let tried: string[] = []
   try {
-    const r = await pickPixabay(query, str(state.category) || 'technology')
-    image = r.pick
-    note = r.note
+    const r = await findBestPixabayImage({
+      queries,
+      category: str(state.category),
+      title: str(state.title),
+      focusKeyword: str(state.focus_keyword),
+      imageStyle: settings.image_style || 'illustration',
+      allowPeople: !!settings.allow_people,
+      disallowIds: usedIds,
+      minScore: 3,
+      limit: 1,
+    })
+    image = r.picks[0] || null
+    tried = r.tried
+    note = image ? `Image selected (score ${image.score}) for "${queries[0] || 'query'}".` : 'No good image found.'
   } catch (err) {
     note = `Pixabay lookup failed: ${err instanceof Error ? err.message : 'error'}`
   }
 
   let coverUrl: string | null = null
   let imageCredit: { user: string; pageUrl: string } | null = null
+  let coverSourceId: string | null = null
+  let coverAlt = clamp(state.cover_alt, 160) || clamp(`${str(state.title)} cover image`, 120)
   if (image) {
     try {
-      coverUrl = await uploadCoverToStorage(str(state.slug) || 'post', image.imageUrl)
+      coverUrl = await uploadCoverToStorage(str(state.slug) || str(state.title) || 'post', image.imageUrl, image.id)
       imageCredit = { user: image.user, pageUrl: image.pageUrl }
-      note = `Image uploaded to Storage (${image.user}).`
+      coverSourceId = String(image.id)
+      coverAlt = buildCoverAltText(state.title, state.focus_keyword, image.tags, state.cover_alt)
+      note = `Image uploaded to Storage (${image.user}, #${image.id}).`
     } catch (err) {
       note = `Image download/upload failed: ${err instanceof Error ? err.message : 'error'}`
       coverUrl = null
       imageCredit = null
+      coverSourceId = null
     }
   }
 
-  // refresh sources/credit lines in markdown
   let draft = str(state.draft_so_far)
-  // remove old cover credit line if any
   draft = draft.replace(/\n?Cover image:.*$/im, '').trim()
   const creditLine = imageCredit ? `Cover image: photo by [${imageCredit.user}](${imageCredit.pageUrl}) on [Pixabay](https://pixabay.com/)` : ''
   if (creditLine) draft = `${draft}\n\n${creditLine}`
-  // ensure sources section exists
   if (!/##\s+Sources\b/i.test(draft)) {
     draft = `${draft}\n\n${buildSourcesMarkdown(state)}`
     if (creditLine) draft = `${draft}\n\n${creditLine}`
   }
 
-  const nextState = { ...state, draft_so_far: draft, cover_image_url: coverUrl, image_credit: imageCredit, image_note: note }
+  const nextState = {
+    ...state,
+    draft_so_far: draft,
+    cover_image_url: coverUrl,
+    cover_source_id: coverSourceId,
+    image_credit: imageCredit,
+    image_note: note,
+    image_queries_tried: tried.slice(0, 30),
+    image_queries: queries,
+    cover_alt: coverAlt,
+    image_missing: !coverUrl,
+  }
   await patchRun(run.id, { state: nextState, step: 'save', status: 'running', image_credit: imageCredit ? `${imageCredit.user} (${imageCredit.pageUrl})` : null, message: note, retries: 0 })
   return { state: nextState }
 }
@@ -1116,11 +1436,17 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
   }
 
   const checks = contentChecks({ ...state, draft_so_far: md })
+  const imageMissing = !str(state.cover_image_url)
+  const triedQueries = Array.isArray(state.image_queries_tried) ? (state.image_queries_tried as unknown[]).map((x) => str(x)).filter(Boolean).slice(0, 30) : []
   let status: 'draft' | 'published' = 'draft'
   let runStatus: 'needs_approval' | 'done' = 'needs_approval'
   let message = ''
 
-  if (settings.mode === 'auto' && checks.ok) {
+  if (imageMissing) {
+    status = 'draft'
+    runStatus = 'needs_approval'
+    message = `no good image found. Queries tried: ${triedQueries.join(' | ') || 'none'}`
+  } else if (settings.mode === 'auto' && checks.ok) {
     status = 'published'
     runStatus = 'done'
     message = 'Auto-published (passed checks).'
@@ -1142,6 +1468,7 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
   const sources = cleanSources(state.research_items)
   const coverUrl = str(state.cover_image_url) || null
   const imageCreditText = credit?.user && credit?.pageUrl ? `Photo by ${str(credit.user)} on Pixabay (${str(credit.pageUrl)})` : null
+  const coverSourceId = str((state as any).cover_source_id) || null
 
   const payload: Json = {
     title,
@@ -1151,6 +1478,7 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     content_html: mdToHtml(md),
     cover_image_url: coverUrl,
     cover_alt: clamp(state.cover_alt, 160) || clamp(`${title} cover image`, 120),
+    cover_source_id: coverSourceId,
     category: str(state.category) || (settings.categories[0] || 'Digital marketing'),
     tags,
     status,
@@ -1177,6 +1505,14 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
 
   const post = await sbInsert('blog_posts', payload)
 
+  if (coverSourceId && coverUrl) {
+    await recordUsedImage(
+      { id: Number(coverSourceId), imageUrl: coverUrl, pageUrl: str((credit as any)?.pageUrl), user: str((credit as any)?.user) || 'Pixabay', width: 0, height: 0, tags: [], score: 0, previewURL: '', webformatURL: '', likes: 0, downloads: 0 },
+      str((post as any)?.id) || null,
+      storagePathFromPublicUrl(coverUrl),
+    )
+  }
+
   await patchRun(run.id, {
     status: runStatus,
     step: 'save',
@@ -1184,7 +1520,7 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     image_credit: imageCreditText,
     message,
     finished_at: now,
-    state: { ...state, saved_post_id: post?.id || null, saved_status: status, content_checks: checks },
+    state: { ...state, saved_post_id: post?.id || null, saved_status: status, content_checks: checks, image_queries_tried: triedQueries },
     retries: 0,
   })
 
@@ -1334,6 +1670,107 @@ async function handleTestPixabay() {
   return ok({ test: 'pixabay', hits, message: `Pixabay OK. Hits: ${hits}.` })
 }
 
+async function handleImageCandidates(body: Json) {
+  const settings = await ensureSettings()
+  const postId = str((body as any).post_id)
+  let post: any = null
+  if (postId) post = await sbGetSingle('blog_posts', `select=id,title,slug,category,focus_keyword,excerpt,cover_source_id&id=eq.${encodeURIComponent(postId)}`)
+  const title = str((body as any).title) || str(post?.title)
+  const focus = str((body as any).focus_keyword) || str(post?.focus_keyword) || title
+  const category = str((body as any).category) || str(post?.category) || (settings.categories[0] || 'Digital marketing')
+  const customQuery = str((body as any).query)
+  if (!title && !customQuery) return bad('Provide post_id, title, or query to find images.')
+
+  const state: Json = { title, focus_keyword: focus, category, image_query: customQuery, image_queries: customQuery ? [customQuery] : [] }
+  const queries = customQuery ? cleanImageQueries([customQuery, ...buildImageQueries(state)]).slice(0, 8) : buildImageQueries(state)
+  const usedIds = await getUsedPixabayIds()
+  if (post?.cover_source_id) usedIds.delete(str(post.cover_source_id))
+  const result = await findBestPixabayImage({
+    queries,
+    category,
+    title,
+    focusKeyword: focus,
+    imageStyle: settings.image_style || 'illustration',
+    allowPeople: !!settings.allow_people,
+    disallowIds: usedIds,
+    minScore: 3,
+    limit: 8,
+  })
+  const candidates = result.picks.slice(0, 8).map((p) => ({
+    id: p.id,
+    thumb_url: p.webformatURL || p.previewURL,
+    preview_url: p.previewURL,
+    tags: p.tags.join(', '),
+    author: p.user,
+    page_url: p.pageUrl,
+    width: p.width,
+    height: p.height,
+    score: p.score,
+  }))
+  return ok({
+    candidates,
+    queries_tried: result.tried.slice(0, 30),
+    message: candidates.length ? `Found ${candidates.length} image options.` : 'No good image found. Try different words.',
+  })
+}
+
+async function handleImageApply(body: Json) {
+  const postId = str((body as any).post_id)
+  const pixabayId = String((body as any).pixabay_id || '').trim()
+  if (!postId) return bad('post_id is required.')
+  if (!/^\d+$/.test(pixabayId)) return bad('A valid pixabay_id is required.')
+
+  const post = await sbGetSingle('blog_posts', `select=id,title,slug,category,focus_keyword,cover_alt,cover_source_id&id=eq.${encodeURIComponent(postId)}`)
+  if (!post) return bad('Post not found.')
+
+  if (str(post.cover_source_id) !== pixabayId && await isPixabayIdUsed(pixabayId)) {
+    return bad('This image is already used by another post. Pick a different image.')
+  }
+
+  const key = Deno.env.get('PIXABAY_KEY') || ''
+  if (!key) return bad('PIXABAY_KEY is missing in function secrets.')
+  await reservePixabaySlot()
+  const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&id=${encodeURIComponent(pixabayId)}`
+  const res = await fetch(url)
+  const data = await readJson(res)
+  if (!res.ok) {
+    const msg = str((data as any)?.error) || `Pixabay error (${res.status})`
+    throw new Error(msg)
+  }
+  const hit = Array.isArray((data as any)?.hits) ? (data as any).hits[0] : null
+  if (!hit) return bad('Image not found on Pixabay.')
+
+  const pick = makePixabayPick(hit, post.title, post.focus_keyword)
+  if (!pick) return bad('Could not read this Pixabay image.')
+  const settings = await ensureSettings()
+  if (!settings.allow_people && hasPeopleTag(pick.tags)) {
+    return bad('This image contains people and is blocked by settings.')
+  }
+
+  const coverUrl = await uploadCoverToStorage(str(post.slug) || str(post.title) || 'post', pick.imageUrl, pick.id)
+  const imageCreditText = `Photo by ${pick.user} on Pixabay (${pick.pageUrl})`
+  const coverAlt = buildCoverAltText(post.title, post.focus_keyword, pick.tags, post.cover_alt)
+  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, {
+    cover_image_url: coverUrl,
+    cover_source_id: String(pick.id),
+    cover_alt: coverAlt,
+    image_credit: imageCreditText,
+    updated_at: nowIso(),
+  })
+  await recordUsedImage(pick, postId, storagePathFromPublicUrl(coverUrl))
+
+  return ok({
+    post_id: postId,
+    cover_image_url: coverUrl,
+    cover_source_id: String(pick.id),
+    cover_alt: coverAlt,
+    image_credit: imageCreditText,
+    page_url: pick.pageUrl,
+    author: pick.user,
+    message: 'Cover image updated.',
+  })
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
   if (req.method !== 'POST') return bad('Method not allowed. Use POST.')
@@ -1355,9 +1792,11 @@ Deno.serve(async (req: Request) => {
     if (action === 'status') return await handleStatus()
     if (action === 'test_serp') return await handleTestSerp()
     if (action === 'test_pixabay') return await handleTestPixabay()
+    if (action === 'image_candidates') return await handleImageCandidates(body)
+    if (action === 'image_apply') return await handleImageApply(body)
     if (action === 'tick') return await handleTick('tick')
     if (action === 'run') return await handleTick('run')
-    return bad(`Unknown action: ${action}. Use run, tick, status, test_serp, or test_pixabay.`)
+    return bad(`Unknown action: ${action}. Use run, tick, status, test_serp, test_pixabay, image_candidates, or image_apply.`)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Auto-blog agent failed.'
     console.error('[auto-blog] error:', message)
