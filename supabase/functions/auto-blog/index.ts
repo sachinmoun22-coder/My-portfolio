@@ -45,7 +45,8 @@ function ok(extra: Json = {}): Response {
 }
 
 function bad(message: string, extra: Json = {}): Response {
-  return json({ ok: false, error: message, ...extra }, 200)
+  const reason = str((extra as any).reason) || 'error'
+  return json({ ok: false, message, error: message, reason, ...extra }, 200)
 }
 
 function str(v: unknown): string {
@@ -304,6 +305,39 @@ function isRateLimit(err: unknown): boolean {
   const status = Number(anyErr?.status || 0)
   const msg = str(anyErr?.message || err).toLowerCase()
   return status === 429 || msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
+}
+
+function classifyError(err: unknown): string {
+  const msg = str((err as any)?.message || err).toLowerCase()
+  if (isRateLimit(err)) return 'groq_rate_limited'
+  if (msg.includes('supabase_url') || msg.includes('service_role') || msg.includes('missing service role')) return 'no_service_key'
+  if (msg.includes('ai_api_key') || (msg.includes('ai is not configured'))) return 'missing_secret:AI_API_KEY'
+  if (msg.includes('serpapi_key')) return 'missing_secret:SERPAPI_KEY'
+  if (msg.includes('pixabay_key')) return 'missing_secret:PIXABAY_KEY'
+  if (msg.includes('google_client_id')) return 'missing_secret:GOOGLE_CLIENT_ID'
+  if (msg.includes('google_client_secret')) return 'missing_secret:GOOGLE_CLIENT_SECRET'
+  if (msg.includes('google_refresh_token')) return 'missing_secret:GOOGLE_REFRESH_TOKEN'
+  if (msg.includes('blogger_blog_id')) return 'missing_secret:BLOGGER_BLOG_ID'
+  if (msg.includes('serpapi')) return 'serp_failed'
+  if (msg.includes('pixabay')) return 'pixabay_failed'
+  if (msg.includes('groq') || msg.includes('ai provider') || msg.includes('openai') || msg.includes('anthropic') || msg.includes('gemini')) return 'groq_failed'
+  if (msg.includes('relation') || msg.includes('does not exist') || msg.includes('schema cache') || msg.includes('column') || msg.includes('storage upload')) return 'db_error'
+  return 'db_error'
+}
+
+function reasonFromMessage(message: string, fallback = 'error'): string {
+  const msg = str(message).toLowerCase()
+  if (!msg) return fallback
+  if (msg.includes('no_service_key') || msg.includes('service_role')) return 'no_service_key'
+  const m = msg.match(/missing[_ ]secret[:\s]+([a-z0-9_]+)/i)
+  if (m) return `missing_secret:${m[1].toUpperCase()}`
+  if (msg.includes('rate limit') || msg.includes('429')) return 'groq_rate_limited'
+  if (msg.includes('serp')) return msg.includes('missing') ? 'missing_secret:SERPAPI_KEY' : 'serp_failed'
+  if (msg.includes('pixabay')) return msg.includes('missing') ? 'missing_secret:PIXABAY_KEY' : 'pixabay_failed'
+  if (msg.includes('locked')) return 'locked'
+  if (msg.includes('ai api key') || msg.includes('ai_api_key')) return 'missing_secret:AI_API_KEY'
+  if (msg.includes('groq') || msg.includes('ai provider')) return 'groq_failed'
+  return fallback
 }
 
 // ---------- helpers ----------
@@ -614,15 +648,19 @@ async function findActiveRun(): Promise<RunRow | null> {
   return (rows[0] as RunRow) || null
 }
 
-async function acquireRunLock(runId: string): Promise<boolean> {
+async function acquireRunLock(runId: string): Promise<{ ok: boolean; staleReleased?: boolean; lockedUntil?: string | null }> {
   const now = nowIso()
   const lockUntil = new Date(Date.now() + 2 * 60 * 1000).toISOString()
   try {
+    // release stale lock opportunistically (safe: only if expired)
+    await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(runId)}&locked_until=lt.${encodeURIComponent(now)}`, { locked_until: null, updated_at: now })
     const rows = await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(runId)}&or=(locked_until.is.null,locked_until.lt.${encodeURIComponent(now)})`, { locked_until: lockUntil, updated_at: now })
-    return Array.isArray(rows) && rows.length > 0
+    if (Array.isArray(rows) && rows.length > 0) return { ok: true }
+    const current = await getRun(runId)
+    return { ok: false, lockedUntil: (current as any)?.locked_until || null }
   } catch {
     // locked_until column missing in old env: allow
-    return true
+    return { ok: true }
   }
 }
 
@@ -1779,47 +1817,49 @@ async function runStep(run: RunRow, settings: Settings): Promise<Json> {
 
 async function processRun(run: RunRow, settings: Settings): Promise<Json> {
   const current = await getRun(run.id)
-  if (!current) return { ok: false, error: 'Run not found.' }
+  if (!current) return { ok: false, reason: 'db_error', message: 'Run not found.', error: 'Run not found.' }
   if (['done', 'failed', 'needs_approval'].includes(str(current.status))) {
-    return { ok: true, run_id: current.id, status: current.status, step: current.step, message: current.message || 'Run already finished.' }
+    return { ok: true, run_id: current.id, status: current.status, step: current.step, message: current.message || 'Run already finished.', done: true }
   }
-  const locked = await acquireRunLock(current.id)
-  if (!locked) return { ok: true, run_id: current.id, status: current.status, step: current.step, skipped: 'locked', message: 'Run is locked by another tick.' }
+  const lock = await acquireRunLock(current.id)
+  if (!lock.ok) return { ok: true, run_id: current.id, status: current.status, step: current.step, skipped: 'locked', reason: 'locked', locked_until: lock.lockedUntil || null, message: 'Another step is running for this slot. Please wait a moment and retry.' }
   try {
     await patchRun(current.id, { status: 'running', message: `Running step: ${str(current.step) || 'topic'}` })
     const before = (await getRun(current.id)) as RunRow
     const result = await runStep(before, settings)
     const after = await getRun(current.id)
     await releaseRunLock(current.id)
+    const status = str(after?.status || 'running')
     return {
       ok: true,
       run_id: current.id,
-      status: after?.status || 'running',
+      status,
       step: after?.step || null,
       topic: after?.topic || null,
       post_id: after?.post_id || null,
       slot_id: (after as any)?.slot_id || (current as any)?.slot_id || null,
       message: after?.message || str((result as any)?.message) || 'Step completed.',
       image_credit: after?.image_credit || null,
+      done: ['done', 'failed', 'needs_approval'].includes(status),
     }
   } catch (err) {
     await releaseRunLock(current.id)
     const e = err as any
     const msg = str(e?.message || err) || 'Step failed.'
+    const reason = classifyError(err)
     const retries = asInt(current.retries, 0) + 1
     if (isRateLimit(err)) {
-      // wait for next tick; do not burn retries hard, but record
-      await patchRun(current.id, { status: 'pending', retries: Math.min(retries, MAX_RETRIES), message: `Rate limited (429). Will retry on next tick. ${msg}`.slice(0, 500) })
-      return { ok: true, run_id: current.id, status: 'pending', step: current.step, message: 'Rate limited (429). Will retry on next tick.', rate_limited: true }
+      await patchRun(current.id, { status: 'pending', retries: Math.min(retries, MAX_RETRIES), message: `Rate limited (429). Waiting then retry. ${msg}`.slice(0, 500) })
+      return { ok: true, run_id: current.id, status: 'pending', step: current.step, rate_limited: true, retry_after_ms: 20000, reason: 'groq_rate_limited', message: 'Groq rate limit (429). Waiting 20 seconds then retrying same step.' }
     }
     if (retries >= MAX_RETRIES) {
       await patchRun(current.id, { status: 'failed', retries, finished_at: nowIso(), message: msg.slice(0, 500) })
       const slotId = str((current as any)?.slot_id)
       if (slotId) await patchSlot(slotId, { status: 'failed', run_id: current.id, message: msg.slice(0, 300) })
-      return { ok: false, run_id: current.id, status: 'failed', step: current.step, error: msg, retries }
+      return { ok: false, run_id: current.id, status: 'failed', step: current.step, error: msg, message: msg, reason, retries, done: true }
     }
     await patchRun(current.id, { status: 'pending', retries, message: `Step failed, will retry (${retries}/${MAX_RETRIES}): ${msg}`.slice(0, 500) })
-    return { ok: false, run_id: current.id, status: 'pending', step: current.step, error: msg, retries, will_retry: true }
+    return { ok: false, run_id: current.id, status: 'pending', step: current.step, error: msg, message: msg, reason, retries, will_retry: true, done: false }
   }
 }
 
@@ -2028,7 +2068,7 @@ async function handleTick(trigger: 'tick' | 'run', auth: { via: 'cron' | 'admin'
   // if scheduler is on: plan + prepare due + publish due
   const scheduleEnabled = !!settings.enabled && !settings.paused && !!settings.start_date
   if (scheduleEnabled) {
-    // 1) plan next 14 days
+    // 1) plan next 14 days (future only; planSlots skips past)
     try { await planSlots(settings, 14) } catch (err) { if (!isMissingTableError(err)) console.error('[auto-blog] planSlots', err) }
 
     // 2) prepare due slot (one step only; runStep handles one step)
@@ -2089,16 +2129,113 @@ async function handleTestSerp() {
 
 async function handleTestPixabay() {
   const key = Deno.env.get('PIXABAY_KEY') || ''
-  if (!key) return bad('PIXABAY_KEY is missing in function secrets.')
+  if (!key) return bad('PIXABAY_KEY is missing in function secrets.', { reason: 'missing_secret:PIXABAY_KEY' })
   const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent('digital marketing')}&image_type=photo&orientation=horizontal&safesearch=true&per_page=5`
   const res = await fetch(url)
   const data = await readJson(res)
   if (!res.ok) {
     const msg = str((data as any)?.error) || `Pixabay error (${res.status})`
-    return bad(`Pixabay test failed: ${msg}`)
+    return bad(`Pixabay test failed: ${msg}`, { reason: 'pixabay_failed' })
   }
   const hits = Array.isArray((data as any)?.hits) ? (data as any).hits.length : 0
   return ok({ test: 'pixabay', hits, message: `Pixabay OK. Hits: ${hits}.` })
+}
+
+async function handleDiagnostics() {
+  const checks: Array<Json> = []
+  const has = (name: string) => !!str(Deno.env.get(name))
+  const secretNames = ['AI_PROVIDER','AI_API_KEY','AI_MODEL','SERPAPI_KEY','PIXABAY_KEY','CRON_SECRET','SITE_URL','GOOGLE_CLIENT_ID','GOOGLE_CLIENT_SECRET','GOOGLE_REFRESH_TOKEN','BLOGGER_BLOG_ID']
+  for (const name of secretNames) {
+    const present = has(name)
+    checks.push({ name: `secret:${name}`, ok: present, message: present ? 'present' : 'missing' })
+  }
+
+  // db access
+  try {
+    const settings = await sbGetSingle('auto_blog_settings', 'select=id,enabled,mode,run_hour&eq.id=1')
+    checks.push({ name: 'db:auto_blog_settings', ok: !!settings, message: settings ? 'read ok' : 'no row (will be created on first run)' })
+  } catch (err) {
+    checks.push({ name: 'db:auto_blog_settings', ok: false, message: str((err as any)?.message || err).slice(0, 200), reason: classifyError(err) })
+  }
+  try {
+    const slots = await sbGetRows('auto_blog_slots', 'select=id,status&limit=200')
+    const planned = slots.filter((s:any)=>str(s.status)==='planned').length
+    const preparing = slots.filter((s:any)=>str(s.status)==='preparing').length
+    const ready = slots.filter((s:any)=>str(s.status)==='ready').length
+    checks.push({ name: 'db:auto_blog_slots', ok: true, message: `read ok (planned ${planned}, preparing ${preparing}, ready ${ready})`, planned, preparing, ready })
+  } catch (err) {
+    checks.push({ name: 'db:auto_blog_slots', ok: false, message: str((err as any)?.message || err).slice(0, 200), reason: classifyError(err) })
+  }
+
+  // Groq tiny test
+  try {
+    const provider = (Deno.env.get('AI_PROVIDER') || 'openai').toLowerCase()
+    if (!Deno.env.get('AI_API_KEY')) {
+      checks.push({ name: 'groq:test', ok: false, message: 'AI_API_KEY missing', reason: 'missing_secret:AI_API_KEY' })
+    } else {
+      const raw = await callAI('Reply with only the word ok.', 'Reply with only: ok', false)
+      const text = str(raw).toLowerCase().replace(/[^a-z]/g, '').slice(0, 10)
+      const okReply = text.includes('ok')
+      checks.push({ name: `${provider}:test`, ok: okReply, message: okReply ? 'reply ok' : `unexpected reply: ${str(raw).slice(0, 60)}` , reason: okReply ? undefined : 'groq_failed' })
+    }
+  } catch (err) {
+    checks.push({ name: 'groq:test', ok: false, message: str((err as any)?.message || err).slice(0, 200), reason: classifyError(err) })
+  }
+
+  // SerpApi test
+  try {
+    const key = Deno.env.get('SERPAPI_KEY') || ''
+    if (!key) {
+      checks.push({ name: 'serpapi:test', ok: false, message: 'SERPAPI_KEY missing', reason: 'missing_secret:SERPAPI_KEY' })
+    } else {
+      const url = `https://serpapi.com/search.json?engine=google&q=${encodeURIComponent('test')}&api_key=${encodeURIComponent(key)}`
+      const res = await fetch(url)
+      const data = await readJson(res)
+      if (!res.ok) {
+        checks.push({ name: 'serpapi:test', ok: false, message: str((data as any)?.error || `HTTP ${res.status}`).slice(0, 200), reason: 'serp_failed' })
+      } else {
+        const account = (data as any)?.search_information || {}
+        const total = (data as any)?.search_metadata || {}
+        checks.push({ name: 'serpapi:test', ok: true, message: 'search ok', usage: { engine: 'google', status: str(total?.status) || 'ok' } })
+      }
+    }
+  } catch (err) {
+    checks.push({ name: 'serpapi:test', ok: false, message: str((err as any)?.message || err).slice(0, 200), reason: classifyError(err) })
+  }
+
+  // Pixabay test
+  try {
+    const key = Deno.env.get('PIXABAY_KEY') || ''
+    if (!key) {
+      checks.push({ name: 'pixabay:test', ok: false, message: 'PIXABAY_KEY missing', reason: 'missing_secret:PIXABAY_KEY' })
+    } else {
+      const url = `https://pixabay.com/api/?key=${encodeURIComponent(key)}&q=${encodeURIComponent('technology')}&image_type=photo&per_page=3&safesearch=true`
+      const res = await fetch(url)
+      const data = await readJson(res)
+      if (!res.ok) checks.push({ name: 'pixabay:test', ok: false, message: str((data as any)?.error || `HTTP ${res.status}`).slice(0, 200), reason: 'pixabay_failed' })
+      else checks.push({ name: 'pixabay:test', ok: true, message: `ok (${Array.isArray((data as any)?.hits) ? (data as any).hits.length : 0} hits)` })
+    }
+  } catch (err) {
+    checks.push({ name: 'pixabay:test', ok: false, message: str((err as any)?.message || err).slice(0, 200), reason: classifyError(err) })
+  }
+
+  // last cron net._http_response (best effort)
+  try {
+    const { url, key } = sbEnv()
+    const res = await fetch(`${url}/rest/v1/rpc/`, { method: 'POST', headers: { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({}) })
+    // ignore - rpc root not useful; try direct table via postgrest if exposed
+    void res
+  } catch { /* ignore */ }
+  try {
+    // try reading via SQL endpoint not available; fallback to pg_net schema via rest is usually not exposed.
+    // best-effort: query net._http_response through exposed view name is unlikely; report unknown.
+    checks.push({ name: 'cron:last_http_response', ok: true, message: 'Not readable from edge function (pg_net not exposed via REST). Check Supabase SQL: select status_code,created from net._http_response order by id desc limit 1;' })
+  } catch {
+    checks.push({ name: 'cron:last_http_response', ok: false, message: 'Could not read cron response.' })
+  }
+
+  const okAll = checks.every((c) => c.ok === true || str(c.name).startsWith('cron:'))
+  return ok({ checks, ok_all: okAll, message: okAll ? 'Diagnostics complete.' : 'Diagnostics found issues.' })
 }
 
 async function handleImageCandidates(body: Json) {
@@ -2190,46 +2327,153 @@ async function handleSlotUpdate(body: Json) {
 
 async function handleSlotSkip(body: Json) {
   const id = str((body as any).id)
-  if (!id) return bad('Slot id missing.')
+  if (!id) return bad('Slot id missing.', { reason: 'bad_request' })
   const slot = await getSlot(id)
-  if (!slot) return bad('Slot not found.')
-  if (str(slot.status) === 'published') return bad('Published slot cannot be skipped.')
-  const updated = await patchSlot(id, { status: 'skipped', message: 'Skipped by admin.' })
+  if (!slot) return bad('Slot not found.', { reason: 'db_error' })
+  if (str(slot.status) === 'published') return bad('Published slot cannot be skipped.', { reason: 'bad_request' })
+  const updated = await patchSlot(id, { status: 'skipped', message: 'Skipped by admin.', updated_at: nowIso() })
   return ok({ slot: updated, message: 'Slot skipped.' })
 }
 
-async function handleSlotPrepare(body: Json) {
-  const id = str((body as any).id)
-  if (!id) return bad('Slot id missing.')
-  const settings = await ensureSettings()
-  const slot = await getSlot(id)
-  if (!slot) return bad('Slot not found.')
-  if (!['planned','failed','needs_approval','skipped'].includes(str(slot.status))) {
-    if (str(slot.status) === 'preparing') return ok({ message: 'Slot is already preparing.', slot })
-    return bad(`Slot is ${slot.status}; cannot prepare now.`)
+async function handleSkipPastSlots() {
+  let slots: SlotRow[] = []
+  try {
+    slots = (await sbGetRows('auto_blog_slots', "select=*&order=slot_date.asc&limit=200")).map((r:any)=>normalizeSlot(r) as SlotRow)
+  } catch (err) {
+    return bad(err instanceof Error ? err.message : 'Could not read slots.', { reason: classifyError(err) })
   }
-  await patchSlot(id, { status: 'planned', message: 'Manual prepare requested.', run_id: null, post_id: null })
-  const fresh = (await getSlot(id)) as SlotRow
-  const run = await startSlotRun(fresh, settings)
+  const now = Date.now()
+  let skipped = 0
+  for (const slot of slots) {
+    if (['published','skipped'].includes(str(slot.status))) continue
+    const t = slot.scheduled_at ? new Date(slot.scheduled_at).getTime() : NaN
+    const isPast = Number.isFinite(t) ? t < now - 60_000 : (str(slot.slot_date) < istDateKey(new Date()))
+    if (!isPast) continue
+    await patchSlot(slot.id, { status: 'skipped', message: 'Skipped (past slot).', updated_at: nowIso() })
+    // release any stale run lock
+    if (slot.run_id) { try { await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(slot.run_id)}`, { locked_until: null, status: str(slot.status)==='preparing' ? 'failed' : undefined, message: 'Skipped because slot was in the past.', updated_at: nowIso() }) } catch { /* ignore */ } }
+    skipped++
+  }
+  return ok({ skipped, message: skipped ? `Skipped ${skipped} past slot(s).` : 'No past slots to skip.' })
+}
+
+async function handleResetStuck(body: Json) {
+  const slotId = str((body as any).slot_id || (body as any).id)
+  const runId = str((body as any).run_id)
+  let slot: SlotRow | null = null
+  if (slotId) slot = await getSlot(slotId)
+  let run: RunRow | null = null
+  const rid = runId || str(slot?.run_id)
+  if (rid) run = await getRun(rid)
+  if (!slot && !run) return bad('Provide slot_id or run_id to reset.', { reason: 'bad_request' })
+  const now = nowIso()
+  if (run?.id) {
+    try {
+      await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(run.id)}`, { status: 'failed', locked_until: null, finished_at: now, message: 'Reset manually (stuck run cleared).', updated_at: now })
+    } catch (err) {
+      return bad(err instanceof Error ? err.message : 'Could not reset run.', { reason: classifyError(err) })
+    }
+  }
+  if (slot?.id) {
+    try {
+      await patchSlot(slot.id, { status: 'planned', run_id: null, message: 'Reset to planned. Ready to prepare again.', updated_at: now })
+    } catch (err) {
+      return bad(err instanceof Error ? err.message : 'Could not reset slot.', { reason: classifyError(err) })
+    }
+  } else if (run?.slot_id) {
+    try { await patchSlot(str(run.slot_id), { status: 'planned', run_id: null, message: 'Reset to planned. Ready to prepare again.', updated_at: now }) } catch { /* ignore */ }
+  }
+  return ok({ message: 'Stuck run cleared. Slot is back to planned.', slot_id: slot?.id || run?.slot_id || null, run_id: run?.id || null })
+}
+
+async function handlePrepare(body: Json) {
+  const slotId = str((body as any).slot_id || (body as any).id)
+  if (!slotId) return bad('slot_id is required for prepare.', { reason: 'bad_request' })
+  let settings: Settings
+  try { settings = await ensureSettings() } catch (err) {
+    return bad(err instanceof Error ? err.message : 'Could not read settings.', { reason: classifyError(err) })
+  }
+  const slot = await getSlot(slotId)
+  if (!slot) return bad('Slot not found.', { reason: 'db_error', slot_id: slotId })
+  if (['published'].includes(str(slot.status))) {
+    return ok({ done: true, slot_id: slotId, status: 'published', message: 'Slot is already published.' })
+  }
+
+  // ensure there is a run for this slot (create or resume)
+  let run: RunRow | null = null
+  if (slot.run_id) run = await getRun(slot.run_id)
+  if (run && ['done', 'needs_approval'].includes(str(run.status))) {
+    // run finished but slot not marked published/ready appropriately - report status
+    const freshSlot = await getSlot(slotId)
+    const st = str(freshSlot?.status || slot.status)
+    if (st === 'needs_approval' || st === 'ready') {
+      return ok({ done: true, run_id: run.id, slot_id: slotId, status: run.status, step: run.step, message: run.message || 'Waiting for review.', post_id: run.post_id || null })
+    }
+    if (st === 'failed') {
+      return json({ ok: false, done: true, run_id: run.id, slot_id: slotId, status: 'failed', step: run.step, reason: reasonFromMessage(run.message || '', 'db_error'), message: run.message || 'Run failed.', error: run.message || 'Run failed.' }, 200)
+    }
+  }
+  if (!run || ['failed'].includes(str(run.status))) {
+    // create fresh run for this slot (manual prepare should work even if past due / previously failed)
+    try {
+      await patchSlot(slotId, { status: 'preparing', message: 'Preparing content...', run_id: null, post_id: str(slot.status) === 'needs_approval' ? (slot.post_id || null) : null })
+      const fresh = (await getSlot(slotId)) as SlotRow
+      run = await createRun(settings, { slot_id: slotId, message: `Run created for slot ${fresh?.slot_date || slot.slot_date}`, state: { slot_id: slotId, slot_target: normalizeTarget(fresh?.target || slot.target), slot_scheduled_at: str(fresh?.scheduled_at || slot.scheduled_at) || null, custom_topic: str(fresh?.custom_topic || slot.custom_topic) || '', category: str(fresh?.category || slot.category) || '' } })
+      await patchSlot(slotId, { status: 'preparing', run_id: run.id, message: 'Preparing content...' })
+    } catch (err) {
+      return bad(err instanceof Error ? err.message : 'Could not create run.', { reason: classifyError(err), slot_id: slotId })
+    }
+  } else {
+    // ensure slot marked preparing
+    try { await patchSlot(slotId, { status: 'preparing', run_id: run.id, message: run.message || 'Preparing content...' }) } catch { /* ignore */ }
+  }
+
   const result = await processRun(run, settings)
-  return json({ ...result, tick: true, slot_id: id, started_new: true }, 200)
+  const slotAfter = await getSlot(slotId)
+  const payload: Json = {
+    ...result,
+    slot_id: slotId,
+    slot_status: slotAfter?.status || null,
+    slot_date: slotAfter?.slot_date || slot.slot_date,
+  }
+  // normalize failure shape
+  if ((result as any).ok === false) {
+    const reason = str((result as any).reason) || classifyError(new Error(str((result as any).message || (result as any).error)))
+    payload.reason = reason
+    payload.message = str((result as any).message || (result as any).error || 'Step failed.')
+    payload.error = payload.message
+    return json(payload, 200)
+  }
+  return json(payload, 200)
+}
+
+async function handleSlotPrepare(body: Json) {
+  // backward compat: do one step and return (UI loop handles the rest)
+  return await handlePrepare(body)
 }
 
 async function handleSlotApprove(body: Json) {
   const id = str((body as any).id)
-  if (!id) return bad('Slot id missing.')
+  if (!id) return bad('Slot id missing.', { reason: 'bad_request' })
   const slot = await getSlot(id)
-  if (!slot) return bad('Slot not found.')
+  if (!slot) return bad('Slot not found.', { reason: 'db_error' })
   const postId = str(slot.post_id)
-  if (!postId) return bad('Slot has no post yet.')
-  const post = await sbGetSingle('blog_posts', `select=id,status,published_at,title,noindex,content_html,cover_image_url&id=eq.${encodeURIComponent(postId)}`)
-  if (!post) return bad('Post not found for this slot.')
-  if (!str(post.title)) return bad('Post title missing.')
-  if (!str(post.content_html) && !str((post as any).content)) return bad('Post content missing.')
+  if (!postId) return bad('Slot has no post yet.', { reason: 'bad_request' })
+  const post = await sbGetSingle('blog_posts', `select=id,status,published_at,title,noindex,content_html,cover_image_url,content&id=eq.${encodeURIComponent(postId)}`)
+  if (!post) return bad('Post not found for this slot.', { reason: 'db_error' })
+  if (!str(post.title)) return bad('Post title missing.', { reason: 'bad_request' })
+  if (!str(post.content_html) && !str((post as any).content)) return bad('Post content missing.', { reason: 'bad_request' })
   const sched = str(slot.scheduled_at)
   const now = Date.now()
   const schedTime = sched ? new Date(sched).getTime() : NaN
-  const publishAt = (Number.isFinite(schedTime) && schedTime > now) ? new Date(schedTime).toISOString() : nowIso()
+  // Review mode: if slot time is already past (or missing), publish immediately.
+  const isPastOrNow = !Number.isFinite(schedTime) || schedTime <= now
+  const publishAt = isPastOrNow ? nowIso() : new Date(schedTime).toISOString()
+  if (isPastOrNow) {
+    await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'published', published_at: publishAt, updated_at: nowIso(), noindex: false })
+    await patchSlot(id, { status: 'published', message: `Approved and published now.`, post_id: postId })
+    return ok({ slot_id: id, post_id: postId, scheduled_at: publishAt, published: true, message: 'Slot approved and published now (past due time).' })
+  }
   await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: publishAt, updated_at: nowIso(), noindex: false })
   await patchSlot(id, { status: 'ready', message: `Approved. Scheduled for ${publishAt}.`, post_id: postId })
   return ok({ slot_id: id, post_id: postId, scheduled_at: publishAt, message: 'Slot approved and scheduled.' })
@@ -2321,25 +2565,41 @@ Deno.serve(async (req: Request) => {
 
   const actionRaw = str(body.action).toLowerCase()
   const action = actionRaw || (body.force === true ? 'run' : 'run')
+  const log = (reason: string, extra: string = '') => {
+    try { console.log(`[auto-blog] action=${action} reason=${reason}${extra ? ' ' + extra : ''}`) } catch { /* ignore */ }
+  }
   try {
-    if (action === 'status') return await handleStatus()
-    if (action === 'test_serp') return await handleTestSerp()
-    if (action === 'test_pixabay') return await handleTestPixabay()
-    if (action === 'image_candidates') return await handleImageCandidates(body)
-    if (action === 'image_apply') return await handleImageApply(body)
-    if (action === 'plan') return await handlePlan(body)
-    if (action === 'publish_due') return await handlePublishDueAction(auth)
-    if (action === 'slot_update') return await handleSlotUpdate(body)
-    if (action === 'slot_skip') return await handleSlotSkip(body)
-    if (action === 'slot_prepare') return await handleSlotPrepare(body)
-    if (action === 'slot_approve') return await handleSlotApprove(body)
-    if (action === 'slot_post_now') return await handleSlotPostNow(body, auth)
-    if (action === 'tick') return await handleTick('tick', auth)
-    if (action === 'run') return await handleTick('run', auth)
-    return bad(`Unknown action: ${action}. Use run, tick, status, plan, publish_due, slot_update, slot_skip, slot_prepare, slot_approve, slot_post_now, test_serp, test_pixabay, image_candidates, or image_apply.`)
+    let res: Response
+    if (action === 'status') res = await handleStatus()
+    else if (action === 'diagnostics') res = await handleDiagnostics()
+    else if (action === 'test_serp') res = await handleTestSerp()
+    else if (action === 'test_pixabay') res = await handleTestPixabay()
+    else if (action === 'image_candidates') res = await handleImageCandidates(body)
+    else if (action === 'image_apply') res = await handleImageApply(body)
+    else if (action === 'plan') res = await handlePlan(body)
+    else if (action === 'publish_due') res = await handlePublishDueAction(auth)
+    else if (action === 'slot_update') res = await handleSlotUpdate(body)
+    else if (action === 'slot_skip') res = await handleSlotSkip(body)
+    else if (action === 'skip_past_slots') res = await handleSkipPastSlots()
+    else if (action === 'slot_reset' || action === 'reset_stuck') res = await handleResetStuck(body)
+    else if (action === 'prepare' || action === 'slot_prepare') res = await handleSlotPrepare(body)
+    else if (action === 'slot_approve') res = await handleSlotApprove(body)
+    else if (action === 'slot_post_now') res = await handleSlotPostNow(body, auth)
+    else if (action === 'tick') res = await handleTick('tick', auth)
+    else if (action === 'run') res = await handleTick('run', auth)
+    else res = bad(`Unknown action: ${action}.`, { reason: 'bad_request' })
+
+    try {
+      const clone = res.clone()
+      const payload = await clone.json().catch(() => null) as any
+      const reason = payload?.ok === false ? str(payload?.reason || payload?.error || 'error') : 'ok'
+      log(reason)
+    } catch { log('ok') }
+    return res
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Auto-blog agent failed.'
-    console.error('[auto-blog] error:', message)
-    return bad(message)
+    const reason = classifyError(err)
+    console.error(`[auto-blog] action=${action} reason=${reason}`)
+    return bad(message, { reason })
   }
 })

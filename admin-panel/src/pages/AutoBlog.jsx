@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Check, AlertTriangle, ExternalLink, Eye, Pencil, Play, Plus, RefreshCw, RotateCcw, Search, Sparkles, Trash2, Unlock, Upload, X } from 'lucide-react'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
@@ -154,21 +154,25 @@ async function runAutoBlog(body = { action: 'run' }) {
     let payload = null
     try {
       payload = await error?.context?.json?.()
-      message = payload?.error || payload?.message || ''
+      message = payload?.message || payload?.error || ''
     } catch { /* ignore unreadable error body */ }
     if (!message) message = error?.message || 'Auto Blog request failed'
     const err = new Error(message)
     err.payload = payload
+    err.reason = payload?.reason || ''
     throw err
   }
   if (!data) throw new Error('Auto Blog request failed (empty response)')
   if (data.ok !== true) {
-    const err = new Error(data?.error || data?.message || 'Auto Blog request failed')
+    const err = new Error(data?.message || data?.error || 'Auto Blog request failed')
     err.payload = data
+    err.reason = data?.reason || ''
     throw err
   }
   return data
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 const DEFAULT_AGENT = {
   enabled: false,
@@ -413,7 +417,28 @@ function postValidation(form) {
 }
 
 
-export default function AutoBlog({ notify }) {
+class AutoBlogBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null } }
+  static getDerivedStateFromError(error) { return { error } }
+  componentDidCatch(error) { try { console.error('[AutoBlog] render error', error) } catch {} }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="auto-blog-page">
+          <div className="page-header"><div><p className="eyebrow">Automation</p><h1 className="page-title">Auto Blog</h1></div></div>
+          <div className="error-banner" role="alert" style={{padding:16,margin:16, border:'1px solid #fca5a5', borderRadius:10, background:'#fef2f2'}}>
+            <strong>Auto Blog page error</strong>
+            <p style={{marginTop:8}}>{String(this.state.error?.message || this.state.error || 'Unknown error')}</p>
+            <button type="button" className="button" style={{marginTop:12}} onClick={() => this.setState({ error: null })}>Try again</button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+function AutoBlogInner({ notify }) {
   const [identity, setIdentity] = useState(DEFAULT_IDENTITY)
   const [identityBase, setIdentityBase] = useState(DEFAULT_IDENTITY)
   const [settings, setSettings] = useState(DEFAULT_SETTINGS)
@@ -442,9 +467,11 @@ export default function AutoBlog({ notify }) {
   const [agentBusy, setAgentBusy] = useState('')
   const [agentMsg, setAgentMsg] = useState('')
   const [agentMsgType, setAgentMsgType] = useState('ok')
-  const [runProgress, setRunProgress] = useState({ active: false, step: '', message: '', log: [], percent: 0, runId: null })
+  const [runProgress, setRunProgress] = useState({ active: false, step: '', message: '', log: [], percent: 0, runId: null, slotId: null, failed: false, reason: '' })
   const [newCategoryName, setNewCategoryName] = useState('')
   const runAbortRef = useRef(false)
+  const [diagnostics, setDiagnostics] = useState(null)
+  const [diagBusy, setDiagBusy] = useState(false)
 
   const [posts, setPosts] = useState([])
   const [postsLoading, setPostsLoading] = useState(true)
@@ -635,8 +662,159 @@ export default function AutoBlog({ notify }) {
 
   const approveSlot = async (slot) => { await runSlotAction('slot_approve', { id: slot.id }, `approve-${slot.id}`) }
   const skipSlot = async (slot) => { await runSlotAction('slot_skip', { id: slot.id }, `skip-${slot.id}`) }
-  const prepareSlot = async (slot) => { await runSlotAction('slot_prepare', { id: slot.id }, `prepare-${slot.id}`) }
   const postNowSlot = async (slot) => { await runSlotAction('slot_post_now', { id: slot.id }, `postnow-${slot.id}`) }
+
+  const appendRunLog = (line) => setRunProgress(prev => {
+    const next = (prev.log || []).concat([line]).slice(-40)
+    return { ...prev, log: next }
+  })
+
+  const runPrepareLoop = async (slot, { resume = false } = {}) => {
+    if (!slot?.id) return
+    runAbortRef.current = false
+    setSlotBusy(`prepare-${slot.id}`)
+    setAgentBusy('run')
+    setAgentMsg('')
+    setRunProgress({ active: true, step: 'starting', message: resume ? 'Resuming...' : 'Starting prepare...', log: [resume ? `Resuming ${slot.slot_date || ''}...` : `Starting prepare for ${slot.slot_date || 'slot'}...`], percent: 5, runId: null, slotId: slot.id, failed: false, reason: '' })
+    let attempt429 = 0
+    try {
+      for (let i = 0; i < 120; i++) {
+        if (runAbortRef.current) break
+        let data
+        try {
+          data = await runAutoBlog({ action: 'prepare', slot_id: slot.id })
+        } catch (e) {
+          const p = e?.payload || {}
+          const msg = e?.message || 'Prepare failed.'
+          const reason = e?.reason || p?.reason || ''
+          const rateLimited = p?.rate_limited || reason === 'groq_rate_limited' || /429|rate limit/i.test(msg)
+          if (rateLimited && attempt429 < 3) {
+            attempt429 += 1
+            const waitMs = Number(p?.retry_after_ms) || 20000
+            setRunProgress(prev => ({ ...prev, active: true, step: prev.step || 'research', message: `Groq rate limit (429). Waiting 20s then retrying same step (${attempt429}/3)...`, log: (prev.log || []).concat([`Rate limit (429). Waiting 20s then retrying same step (${attempt429}/3)...`]).slice(-40), failed: false, reason: 'groq_rate_limited' }))
+            await sleep(waitMs)
+            continue
+          }
+          if (p?.will_retry && p?.status === 'pending') {
+            setRunProgress(prev => ({ ...prev, active: true, message: msg, log: (prev.log || []).concat([`Retrying: ${msg}`]).slice(-40), reason: reason || prev.reason }))
+            await sleep(2000)
+            continue
+          }
+          setRunProgress(prev => ({ ...prev, active: false, failed: true, reason: reason || 'error', message: msg, log: (prev.log || []).concat([`Error: ${msg}${reason ? ` (${reason})` : ''}`]).slice(-40) }))
+          setAgentMsgType('error')
+          setAgentMsg(msg)
+          notify(msg, 'error')
+          await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+          return
+        }
+
+        attempt429 = 0
+        const step = data?.step || ''
+        const state = data?.state || {}
+        const serverMsg = data?.message || ''
+        const label = stepLabel(step, state)
+        const total = Array.isArray(state?.sections) ? state.sections.length : 0
+        const idx = Number(state?.section_index || 0)
+        let percent = 10
+        if (step === 'topic') percent = 10
+        else if (step === 'research') percent = 20
+        else if (step === 'outline') percent = 30
+        else if (step === 'section') percent = 30 + Math.round((total ? (idx / Math.max(total,1)) : 0) * 45)
+        else if (step === 'seo') percent = 80
+        else if (step === 'image') percent = 90
+        else if (step === 'save') percent = 98
+        const status = String(data?.status || data?.slot_status || '')
+        if (['done', 'needs_approval', 'failed', 'published', 'ready'].includes(status) || data?.done === true) percent = 100
+
+        const logLine = serverMsg || label
+        setRunProgress(prev => ({
+          active: !(data?.done === true || ['done','needs_approval','failed','published','ready'].includes(status)),
+          step,
+          message: serverMsg || label,
+          log: logLine ? (prev.log || []).concat([logLine]).slice(-40) : (prev.log || []),
+          percent,
+          runId: data?.run_id || prev.runId,
+          slotId: slot.id,
+          failed: status === 'failed' || data?.ok === false,
+          reason: data?.reason || prev.reason || '',
+        }))
+
+        if (data?.rate_limited) {
+          attempt429 += 1
+          if (attempt429 > 3) break
+          await sleep(Number(data?.retry_after_ms) || 20000)
+          continue
+        }
+        if (data?.skipped === 'locked') {
+          appendRunLog('Locked by another step. Waiting 3s...')
+          await sleep(3000)
+          continue
+        }
+        if (data?.done === true || ['done','needs_approval','failed','published','ready'].includes(status)) {
+          setAgentMsgType(status === 'failed' ? 'error' : 'ok')
+          setAgentMsg(serverMsg || (status === 'needs_approval' ? 'Draft ready for review.' : status === 'failed' ? 'Run failed.' : 'Done.'))
+          await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+          return
+        }
+        await sleep(1200)
+      }
+      if (runAbortRef.current) {
+        setRunProgress(prev => ({ ...prev, active: false, message: 'Stopped.', log: (prev.log || []).concat(['Stopped by user.']).slice(-40) }))
+      } else {
+        setRunProgress(prev => ({ ...prev, active: false, failed: true, message: 'Stopped before finish. You can resume.', log: (prev.log || []).concat(['Stopped before finish. Click Resume.']).slice(-40) }))
+      }
+    } finally {
+      setAgentBusy('')
+      setSlotBusy('')
+      await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+    }
+  }
+
+  const prepareSlot = async (slot) => { await runPrepareLoop(slot, { resume: false }) }
+  const resumePrepare = async () => {
+    const slot = slots.find(s => s.id === runProgress.slotId) || (runProgress.slotId ? null : null)
+    if (slot) { await runPrepareLoop(slot, { resume: true }); return }
+    if (runProgress.slotId) { notify('Slot not found. Refresh and try Prepare now.', 'error'); return }
+    await startRun()
+  }
+
+  const resetStuckSlot = async (slot) => {
+    setSlotBusy(`reset-${slot.id}`)
+    try {
+      const data = await runAutoBlog({ action: 'reset_stuck', slot_id: slot.id })
+      notify(data.message || 'Stuck run cleared')
+      await Promise.all([load(false), loadSlots(false)])
+    } catch (err) {
+      notify(err.message || 'Could not reset slot', 'error')
+    } finally {
+      setSlotBusy('')
+    }
+  }
+
+  const skipPastSlots = async () => {
+    setSlotBusy('skip-past')
+    try {
+      const data = await runAutoBlog({ action: 'skip_past_slots' })
+      notify(data.message || 'Done')
+      await loadSlots(false)
+    } catch (err) {
+      notify(err.message || 'Could not skip past slots', 'error')
+    } finally {
+      setSlotBusy('')
+    }
+  }
+
+  const runDiagnostics = async () => {
+    setDiagBusy(true)
+    try {
+      const data = await runAutoBlog({ action: 'diagnostics' })
+      setDiagnostics(data)
+    } catch (err) {
+      setDiagnostics({ ok: false, message: err.message || 'Diagnostics failed', checks: [{ name: 'diagnostics', ok: false, message: err.message || 'Diagnostics failed', reason: err.reason || 'error' }] })
+    } finally {
+      setDiagBusy(false)
+    }
+  }
 
   const openImagePicker = async (post, customQuery = '') => {
     if (!post?.id) return
@@ -969,21 +1147,32 @@ export default function AutoBlog({ notify }) {
   const startRun = async () => {
     runAbortRef.current = false
     setAgentBusy('run')
-    setRunProgress({ active: true, step: 'starting', message: 'Starting agent...', log: ['Starting agent...'], percent: 5, runId: null })
+    setAgentMsg('')
+    setRunProgress({ active: true, step: 'starting', message: 'Starting agent...', log: ['Starting agent...'], percent: 5, runId: null, slotId: null, failed: false, reason: '' })
+    let attempt429 = 0
     try {
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 120; i++) {
         if (runAbortRef.current) break
         let data
         try {
           data = await runAutoBlog({ action: 'run' })
         } catch (e) {
-          const p = e.payload || {}
-          if ((p.will_retry || p.rate_limited) && p.status === 'pending') {
-            data = p
-          } else {
-            throw e
+          const p = e?.payload || {}
+          const msg = e?.message || 'Run failed'
+          const reason = e?.reason || p?.reason || ''
+          const rateLimited = p?.rate_limited || reason === 'groq_rate_limited' || /429|rate limit/i.test(msg)
+          if (rateLimited && attempt429 < 3) {
+            attempt429++
+            setRunProgress(prev => ({ ...prev, active: true, message: `Groq rate limit (429). Waiting 20s then retrying (${attempt429}/3)...`, log: (prev.log || []).concat([`Rate limit (429). Waiting 20s (${attempt429}/3)...`]).slice(-40), reason: 'groq_rate_limited' }))
+            await sleep(20000)
+            continue
           }
+          setRunProgress(prev => ({ ...prev, active: false, failed: true, reason: reason || 'error', message: msg, log: (prev.log || []).concat([`Error: ${msg}${reason ? ` (${reason})` : ''}`]).slice(-40) }))
+          setAgentMsgType('error'); setAgentMsg(msg); notify(msg, 'error')
+          await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+          return
         }
+        attempt429 = 0
         const step = data?.step || ''
         const state = data?.state || data?.settings?.state || {}
         const serverMsg = data?.message || ''
@@ -1002,65 +1191,52 @@ export default function AutoBlog({ notify }) {
         if (['done', 'needs_approval', 'failed'].includes(status)) percent = 100
         const logLine = serverMsg || label
         setRunProgress(prev => ({
-          active: !['done', 'needs_approval', 'failed', 'skipped'].includes(status) && !data?.skipped,
+          active: !(['done', 'needs_approval', 'failed', 'skipped'].includes(status) || data?.skipped || data?.done === true),
           step,
           message: serverMsg || label,
-          log: [...prev.log, logLine].slice(-16),
+          log: logLine ? (prev.log || []).concat([logLine]).slice(-40) : (prev.log || []),
           percent,
-          runId: data?.run_id || prev.runId
+          runId: data?.run_id || prev.runId,
+          slotId: data?.slot_id || prev.slotId,
+          failed: status === 'failed' || data?.ok === false,
+          reason: data?.reason || prev.reason || '',
         }))
-        setAgentMsg(serverMsg || label)
-        setAgentMsgType(status === 'failed' ? 'error' : 'ok')
-        await Promise.all([load(false), loadPosts(false)])
 
-        if (data?.skipped || ['done', 'needs_approval', 'failed'].includes(status)) {
-          notify(serverMsg || `Run finished: ${status || data?.skipped || 'done'}`, status === 'failed' ? 'error' : 'success')
-          break
+        if (data?.rate_limited) {
+          attempt429++
+          if (attempt429 > 3) break
+          setRunProgress(prev => ({ ...prev, message: `Rate limited (429). Waiting 20s (${attempt429}/3)...` }))
+          await sleep(Number(data?.retry_after_ms) || 20000)
+          continue
         }
-        // wait before next step (and longer for rate limit)
-        await new Promise(r => setTimeout(r, data?.rate_limited ? 30000 : 1500))
+        if (data?.skipped === 'locked') { appendRunLog('Locked by another step. Waiting 3s...'); await sleep(3000); continue }
+        if (['done', 'needs_approval', 'failed'].includes(status) || data?.done === true) {
+          setAgentMsgType(status === 'failed' ? 'error' : 'ok')
+          setAgentMsg(serverMsg || (status === 'needs_approval' ? 'Draft ready for review.' : 'Done.'))
+          await Promise.all([load(false), loadPosts(false), loadSlots(false)])
+          return
+        }
+        if (data?.skipped) {
+          setRunProgress(prev => ({ ...prev, active: false, message: serverMsg || 'Skipped.', percent: 100 }))
+          setAgentMsgType('ok'); setAgentMsg(serverMsg || 'Skipped.')
+          await Promise.all([load(false), loadSlots(false)])
+          return
+        }
+        await sleep(1200)
       }
+      if (runAbortRef.current) setRunProgress(prev => ({ ...prev, active: false, message: 'Stopped.' }))
+      else setRunProgress(prev => ({ ...prev, active: false, failed: true, message: 'Stopped before finish. You can resume.', log: (prev.log || []).concat(['Stopped before finish. Click Resume.']).slice(-40) }))
     } catch (err) {
       const msg = err.message || 'Run failed'
-      setRunProgress(prev => ({ ...prev, active: false, message: msg, log: [...prev.log, `Error: ${msg}`].slice(-16) }))
-      setAgentMsg(msg)
-      setAgentMsgType('error')
-      notify(msg, 'error')
+      setRunProgress(prev => ({ ...prev, active: false, failed: true, reason: err?.reason || 'error', message: msg, log: (prev.log || []).concat([`Error: ${msg}`]).slice(-40) }))
+      setAgentMsgType('error'); setAgentMsg(msg); notify(msg, 'error')
+      await load(false)
     } finally {
       setAgentBusy('')
-      setRunProgress(prev => ({ ...prev, active: false }))
+      await Promise.all([loadPosts(false), loadSlots(false)])
     }
   }
 
-  const retryTopic = async (topic) => {
-    setBusy(`retry-${topic.id}`)
-    try {
-      const { error } = await supabase.from('blog_topics').update({ status: 'queued', error: null, updated_at: new Date().toISOString() }).eq('id', topic.id)
-      if (error) throw error
-      notify('Topic queued again')
-      await load(false)
-    } catch (err) {
-      notify(err.message || 'Could not retry topic', 'error')
-    } finally {
-      setBusy('')
-    }
-  }
-
-  const removeTopic = async () => {
-    if (!confirmTopic) return
-    setBusy('delete')
-    try {
-      const { error } = await supabase.from('blog_topics').delete().eq('id', confirmTopic.id)
-      if (error) throw error
-      notify('Topic removed')
-      setConfirmTopic(null)
-      await load(false)
-    } catch (err) {
-      notify(err.message || 'Could not remove topic', 'error')
-    } finally {
-      setBusy('')
-    }
-  }
 
   const approveAgentPost = async (post) => {
     setAgentBusy(`approve-${post.id}`)
@@ -1575,6 +1751,7 @@ export default function AutoBlog({ notify }) {
       <FormCard
         title="Calendar (next slots)"
         description="Edit planned slots. Slots needing approval are highlighted. 'Post now' publishes immediately."
+        actions={<button type="button" className="button ghost small" onClick={skipPastSlots} disabled={!!slotBusy || !!agentBusy}>{slotBusy==='skip-past' ? 'Skipping...' : 'Skip all past slots'}</button>}
       >
         {slotsLoading ? <Spinner label="Loading slots..." /> : slots.length === 0 ? (
           <EmptyState icon="file" title="No slots yet" description="Set start date/time, save schedule, then click Plan 14 days." />
@@ -1614,9 +1791,10 @@ export default function AutoBlog({ notify }) {
                             </div>
                           </details>
                           {!['published','skipped'].includes(slot.status) && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => skipSlot(slot)}>Skip</button>}
-                          {['planned','failed','needs_approval','skipped'].includes(slot.status) && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => prepareSlot(slot)}>{slotBusy===`prepare-${slot.id}`?'...':'Prepare now'}</button>}
+                          {['planned','failed','needs_approval','skipped','preparing'].includes(slot.status) && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => prepareSlot(slot)}>{slotBusy===`prepare-${slot.id}`?'Preparing...':'Prepare now'}</button>}
                           {slot.status === 'needs_approval' && <button type="button" className="button small" disabled={!!slotBusy} onClick={() => approveSlot(slot)}>{slotBusy===`approve-${slot.id}`?'...':'Approve'}</button>}
                           {['needs_approval','ready','failed'].includes(slot.status) && slot.post_id && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => postNowSlot(slot)}>{slotBusy===`postnow-${slot.id}`?'...':'Post now'}</button>}
+                          {['preparing','failed','planned','needs_approval'].includes(slot.status) && <button type="button" className="button ghost small" disabled={!!slotBusy} onClick={() => resetStuckSlot(slot)}>{slotBusy===`reset-${slot.id}`?'...':'Reset stuck run'}</button>}
                           {slot.post_id && <button type="button" className="button ghost small" onClick={() => { const p = posts.find(x=>x.id===slot.post_id); if (p) openEditor(p); else { loadPosts(false).then(()=>{ const pp = (posts||[]).find(x=>x.id===slot.post_id); if (pp) openEditor(pp); else notify('Post not loaded yet. Refresh posts.', 'error') }) } }}>Open post</button>}
                         </div>
                       </td>
@@ -1766,7 +1944,49 @@ export default function AutoBlog({ notify }) {
               </button>
             </div>
             {agentMsg && <p className={`auto-agent-msg ${agentMsgType === 'error' ? 'error' : 'ok'}`} role="status">{agentMsg}</p>}
+            {(runProgress.active || runProgress.log?.length > 0) && (
+              <div className="auto-run-progress" style={{marginTop:12,padding:12,border:'1px solid var(--line,#e5e7eb)',borderRadius:10}}>
+                <div style={{display:'flex',justifyContent:'space-between',gap:8,alignItems:'center'}}>
+                  <strong>{runProgress.active ? 'Preparing...' : (runProgress.failed ? 'Stopped with error' : 'Last run')}</strong>
+                  <div className="auto-inline-row" style={{gap:8}}>
+                    {runProgress.active && <button type="button" className="button ghost small" onClick={() => { runAbortRef.current = true }}>Stop</button>}
+                    {!runProgress.active && (runProgress.failed || runProgress.slotId) && <button type="button" className="button small" onClick={resumePrepare} disabled={!!agentBusy || !!slotBusy}>Resume</button>}
+                  </div>
+                </div>
+                <p className="muted small" style={{marginTop:6}}>{runProgress.message || 'Working...'}</p>
+                {runProgress.step && <p className="muted small">Step: <code>{runProgress.step}</code>{runProgress.reason ? <> · Reason: <code>{runProgress.reason}</code></> : null}</p>}
+                <div style={{height:8,background:'rgba(0,0,0,0.08)',borderRadius:999,overflow:'hidden',marginTop:8}}>
+                  <div style={{width:`${Math.max(5, Math.min(100, runProgress.percent || 5))}%`,height:'100%',background: runProgress.failed ? '#dc2626' : 'var(--accent,#2563eb)'}} />
+                </div>
+                <div style={{marginTop:8,maxHeight:180,overflow:'auto',fontSize:12}}>
+                  {(runProgress.log || []).slice(-12).map((line, i) => <div key={i} className="muted" style={{padding:'2px 0'}}>{line}</div>)}
+                </div>
+              </div>
+            )}
           </div>
+        </FormCard>
+
+        <FormCard
+          title="Diagnostics"
+          description="Checks DB access, secrets (names only), Groq/SerpApi/Pixabay test, and cron status hint."
+          actions={<button type="button" className="button ghost" onClick={runDiagnostics} disabled={diagBusy}>{diagBusy ? <span className="btn-spinner" aria-hidden="true"/> : <Search className="icon-16" aria-hidden="true"/>}<span>{diagBusy ? 'Running...' : 'Run diagnostics'}</span></button>}
+        >
+          {!diagnostics ? (
+            <p className="muted small">No diagnostics run yet.</p>
+          ) : (
+            <div style={{display:'grid',gap:8}}>
+              <p className={`auto-agent-msg ${diagnostics.ok === false ? 'error' : 'ok'}`}>{diagnostics.message || 'Diagnostics complete.'}</p>
+              {(diagnostics.checks || []).map((c, i) => (
+                <div key={i} style={{display:'flex',gap:10,alignItems:'flex-start',padding:'8px 0',borderBottom:'1px solid rgba(0,0,0,0.06)'}}>
+                  <span style={{width:18,flex:'0 0 18px',color: c.ok ? '#16a34a' : '#dc2626',fontWeight:700}}>{c.ok ? '✓' : '✕'}</span>
+                  <div>
+                    <div><strong style={{fontSize:13}}>{c.name}</strong></div>
+                    <div className="muted small">{c.message}{c.reason ? <> · <code>{c.reason}</code></> : null}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </FormCard>
       </div>
 
@@ -2420,4 +2640,9 @@ export default function AutoBlog({ notify }) {
 
 function CheckPill() {
   return <span className="auto-notice-dot" aria-hidden="true" />
+}
+
+
+export default function AutoBlog(props) {
+  return <AutoBlogBoundary><AutoBlogInner {...props} /></AutoBlogBoundary>
 }
