@@ -388,6 +388,20 @@ function normalizeSlotStatus(v: unknown): string {
   const s = str(v).toLowerCase()
   return (SLOT_STATUSES as readonly string[]).includes(s as any) ? s : 'planned'
 }
+function normalizeSlot(row: any): SlotRow {
+  return {
+    id: str(row?.id),
+    slot_date: str(row?.slot_date),
+    scheduled_at: str(row?.scheduled_at) || null,
+    target: normalizeTarget(row?.target),
+    category: str(row?.category) || null,
+    custom_topic: str(row?.custom_topic) || null,
+    status: normalizeSlotStatus(row?.status),
+    run_id: str(row?.run_id) || null,
+    post_id: str(row?.post_id) || null,
+    message: str(row?.message) || null,
+  }
+}
 function isMissingTableError(err: unknown): boolean {
   const msg = str((err as any)?.message || err).toLowerCase()
   return msg.includes('does not exist') || msg.includes('relation') || msg.includes('schema cache') || msg.includes('could not find')
@@ -1991,6 +2005,7 @@ async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string })
         if (!pubAt || new Date(pubAt).getTime() > now) patch.published_at = nowIso()
         // flip scheduled->published when time passed
         if (str(post.status) === 'scheduled' || str(post.status) === 'draft') patch.status = 'published'
+        if (post.noindex !== false) patch.noindex = false
         if (Object.keys(patch).length > 1) await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, patch)
       }
 

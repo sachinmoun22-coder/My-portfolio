@@ -148,15 +148,40 @@ function invokeErrorMessage(error) {
 }
 
 async function runAutoBlog(body = { action: 'run' }) {
-  const { data, error } = await supabase.functions.invoke('auto-blog', { body })
+  const { data: sessionData } = await supabase.auth.getSession()
+  let session = sessionData?.session
+  const invoke = (token) => supabase.functions.invoke('auto-blog', {
+    body,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  let { data, error } = await invoke(session?.access_token)
+  let payload = null
+  let message = ''
   if (error) {
-    let message = ''
-    let payload = null
     try {
       payload = await error?.context?.json?.()
       message = payload?.message || payload?.error || ''
     } catch { /* ignore unreadable error body */ }
     if (!message) message = error?.message || 'Auto Blog request failed'
+    if (/invalid jwt|expired|401/i.test(message) && session?.refresh_token) {
+      const refreshed = await supabase.auth.refreshSession()
+      const token = refreshed.data?.session?.access_token
+      if (token) {
+        session = refreshed.data.session
+        ;({ data, error } = await invoke(token))
+        payload = null
+        message = ''
+      }
+    }
+  }
+  if (error) {
+    if (!message) {
+      try {
+        payload = await error?.context?.json?.()
+        message = payload?.message || payload?.error || ''
+      } catch { /* ignore unreadable error body */ }
+      if (!message) message = error?.message || 'Auto Blog request failed'
+    }
     const err = new Error(message)
     err.payload = payload
     err.reason = payload?.reason || ''
@@ -697,7 +722,7 @@ function AutoBlogInner({ notify }) {
           }
           if (p?.will_retry && p?.status === 'pending') {
             setRunProgress(prev => ({ ...prev, active: true, message: msg, log: (prev.log || []).concat([`Retrying: ${msg}`]).slice(-40), reason: reason || prev.reason }))
-            await sleep(2000)
+            await sleep(600)
             continue
           }
           setRunProgress(prev => ({ ...prev, active: false, failed: true, reason: reason || 'error', message: msg, log: (prev.log || []).concat([`Error: ${msg}${reason ? ` (${reason})` : ''}`]).slice(-40) }))
@@ -746,17 +771,44 @@ function AutoBlogInner({ notify }) {
           continue
         }
         if (data?.skipped === 'locked') {
-          appendRunLog('Locked by another step. Waiting 3s...')
-          await sleep(3000)
+          appendRunLog('Locked by another step. Waiting...')
+          await sleep(800)
           continue
         }
         if (data?.done === true || ['done','needs_approval','failed','published','ready'].includes(status)) {
-          setAgentMsgType(status === 'failed' ? 'error' : 'ok')
-          setAgentMsg(serverMsg || (status === 'needs_approval' ? 'Draft ready for review.' : status === 'failed' ? 'Run failed.' : 'Done.'))
+          const postId = data?.post_id || data?.state?.saved_post_id
+          if (status === 'failed' || data?.ok === false || (!postId && status !== 'published')) {
+            const msg = serverMsg || 'Run failed.'
+            setAgentMsgType('error')
+            setAgentMsg(msg)
+            await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+            return
+          }
+          if (status === 'published') {
+            setAgentMsgType('ok')
+            setAgentMsg(serverMsg || 'Slot is already published.')
+            await Promise.all([load(false), loadSlots(false), loadPosts(false)])
+            return
+          }
+          setRunProgress(prev => ({ ...prev, active: true, step: 'publish', message: 'Prepare done. Publishing automatically...', percent: 99, log: (prev.log || []).concat(['Prepare done. Publishing automatically...']).slice(-40) }))
+          try {
+            const pub = await runAutoBlog({ action: 'slot_post_now', id: slot.id })
+            const pubMsg = Number(pub?.published) > 0 ? 'Prepared and published automatically.' : `Prepared. Publish pending: ${pub?.results?.[0]?.error || 'use Post now'}`
+            setAgentMsgType('ok')
+            setAgentMsg(pubMsg)
+            notify(pubMsg)
+            setRunProgress(prev => ({ ...prev, active: false, step: 'published', message: pubMsg, percent: 100, log: (prev.log || []).concat([pubMsg]).slice(-40) }))
+          } catch (e) {
+            const pubErr = e?.message || 'Could not publish automatically. Use Post now.'
+            setAgentMsgType('error')
+            setAgentMsg(pubErr)
+            notify(pubErr, 'error')
+            setRunProgress(prev => ({ ...prev, active: false, failed: true, message: pubErr, log: (prev.log || []).concat([`Publish error: ${pubErr}`]).slice(-40) }))
+          }
           await Promise.all([load(false), loadSlots(false), loadPosts(false)])
           return
         }
-        await sleep(1200)
+        await sleep(250)
       }
       if (runAbortRef.current) {
         setRunProgress(prev => ({ ...prev, active: false, message: 'Stopped.', log: (prev.log || []).concat(['Stopped by user.']).slice(-40) }))
