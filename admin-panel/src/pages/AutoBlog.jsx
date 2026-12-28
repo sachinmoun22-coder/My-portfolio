@@ -1110,12 +1110,19 @@ function AutoBlogInner({ notify }) {
   const addAgentCategory = () => {
     const name = newCategoryName.trim()
     if (!name) return
-    if (agent.categories.some(c => c.toLowerCase() === name.toLowerCase())) { setNewCategoryName(''); return }
+    if (name.length > 40) { notify('Category name is too long (max 40 chars).', 'error'); return }
+    if ((agent.categories || []).length >= 10) { notify('Maximum 10 categories.', 'error'); return }
+    if ((agent.categories || []).some(c => String(c || '').trim().toLowerCase() === name.toLowerCase())) { setNewCategoryName(''); notify('Category already exists.'); return }
     setAgent(c => ({ ...c, categories: [...(c.categories || []), name] }))
     setNewCategoryName('')
   }
   const removeAgentCategory = (name) => {
-    setAgent(c => ({ ...c, categories: (c.categories || []).filter(x => x !== name) }))
+    const target = String(name || '').trim().toLowerCase()
+    const list = agent.categories || []
+    if (list.length <= 1) { notify('Keep at least one category.', 'error'); return }
+    const next = list.filter(x => String(x || '').trim().toLowerCase() !== target)
+    if (next.length === list.length) return
+    setAgent(c => ({ ...c, categories: next }))
   }
 
   const runAgentAction = async (action) => {
@@ -1274,6 +1281,37 @@ function AutoBlogInner({ notify }) {
       setAgentBusy('')
     }
   }
+
+  const removeTopic = async () => {
+    if (!confirmTopic) return
+    setBusy('delete')
+    try {
+      const { error } = await supabase.from('blog_topics').delete().eq('id', confirmTopic.id)
+      if (error) throw error
+      notify('Topic removed')
+      setConfirmTopic(null)
+      await load(false)
+    } catch (err) {
+      notify(err.message || 'Could not remove topic', 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const retryTopic = async (topic) => {
+    setBusy(`retry-${topic.id}`)
+    try {
+      const { error } = await supabase.from('blog_topics').update({ status: 'queued', error: null, updated_at: new Date().toISOString() }).eq('id', topic.id)
+      if (error) throw error
+      notify('Topic queued again')
+      await load(false)
+    } catch (err) {
+      notify(err.message || 'Could not re-queue topic', 'error')
+    } finally {
+      setBusy('')
+    }
+  }
+
   const closeConfirm = () => { if (busy !== 'delete') setConfirmTopic(null) }
 
   const patchTopic = async (id, patch, busyKey) => {
