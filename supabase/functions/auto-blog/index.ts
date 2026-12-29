@@ -8,7 +8,11 @@ const corsHeaders = {
 
 const IST_TZ = 'Asia/Kolkata'
 const IST_OFFSET_MIN = 330
-const MAX_RETRIES = 3
+const STEP_ATTEMPT_LIMIT = 3
+const SERP_MONTHLY_LIMIT = 240
+const SERP_TIMEOUT_MS = 8000
+const STEP_ORDER = ['topic', 'research', 'outline', 'sections', 'seo_fields', 'image', 'save'] as const
+const STEP_ALIASES: Record<string, string> = { section: 'sections', seo: 'seo_fields' }
 const DEFAULT_CATEGORIES = ['AI updates', 'Digital marketing', 'Vibe coding']
 const SITE_FALLBACK = 'https://sachin-moun.vercel.app'
 const SLOT_TARGETS = ['portfolio', 'blogger', 'both'] as const
@@ -156,21 +160,43 @@ async function sbGetSingle(table: string, query: string): Promise<any | null> {
 }
 
 async function sbInsert(table: string, row: Json): Promise<any> {
-  const data = await sbJson(`/rest/v1/${table}`, {
+  const init = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-    body: JSON.stringify(row),
-  })
-  return Array.isArray(data) ? data[0] : data
+  }
+  let clean = { ...row }
+  for (let i = 0; i < 4; i++) {
+    try {
+      const data = await sbJson(`/rest/v1/${table}`, { ...init, body: JSON.stringify(clean) })
+      return Array.isArray(data) ? data[0] : data
+    } catch (err) {
+      const col = missingColumnName(err)
+      if (!col || !OPTIONAL_COLUMNS.has(col) || !(col in clean)) throw err
+      clean = { ...clean }
+      delete clean[col]
+    }
+  }
+  throw new Error(`Could not insert into ${table} after dropping missing columns.`)
 }
 
 async function sbPatch(table: string, query: string, patch: Json): Promise<any[]> {
-  const data = await sbJson(`/rest/v1/${table}?${query}`, {
+  const init = {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-    body: JSON.stringify(patch),
-  })
-  return Array.isArray(data) ? data : (data ? [data] : [])
+  }
+  let clean = { ...patch }
+  for (let i = 0; i < 4; i++) {
+    try {
+      const data = await sbJson(`/rest/v1/${table}?${query}`, { ...init, body: JSON.stringify(clean) })
+      return Array.isArray(data) ? data : (data ? [data] : [])
+    } catch (err) {
+      const col = missingColumnName(err)
+      if (!col || !OPTIONAL_COLUMNS.has(col) || !(col in clean)) throw err
+      clean = { ...clean }
+      delete clean[col]
+    }
+  }
+  throw new Error(`Could not patch ${table} after dropping missing columns.`)
 }
 
 async function sbUpload(bucket: string, path: string, bytes: Uint8Array, contentType: string): Promise<void> {
@@ -388,6 +414,30 @@ function normalizeSlotStatus(v: unknown): string {
   const s = str(v).toLowerCase()
   return (SLOT_STATUSES as readonly string[]).includes(s as any) ? s : 'planned'
 }
+function normalizeStep(v: unknown): string {
+  const s = str(v).toLowerCase()
+  const mapped = STEP_ALIASES[s] || s
+  return (STEP_ORDER as readonly string[]).includes(mapped) ? mapped : 'topic'
+}
+function assertOneRow(rows: any[], what: string): void {
+  if (!Array.isArray(rows) || rows.length !== 1) {
+    const count = Array.isArray(rows) ? rows.length : 0
+    throw new Error(`Database update affected ${count} row(s) in ${what}; expected exactly 1.`)
+  }
+}
+function attemptKeyFor(step: string, state: Json): string {
+  return step === 'sections' ? `sections:${asInt(state.section_index, 0)}` : step
+}
+function isMissingColumnError(err: unknown): boolean {
+  const msg = str((err as any)?.message || err).toLowerCase()
+  return msg.includes('column') && (msg.includes('does not exist') || msg.includes('schema cache'))
+}
+const OPTIONAL_COLUMNS = new Set(['updated_at', 'post_id', 'run_id'])
+function missingColumnName(err: unknown): string {
+  const msg = str((err as any)?.message || err)
+  const m = msg.match(/could not find the '([^']+)' column/i)
+  return m ? m[1] : ''
+}
 function normalizeSlot(row: any): SlotRow {
   return {
     id: str(row?.id),
@@ -405,6 +455,19 @@ function normalizeSlot(row: any): SlotRow {
 function isMissingTableError(err: unknown): boolean {
   const msg = str((err as any)?.message || err).toLowerCase()
   return msg.includes('does not exist') || msg.includes('relation') || msg.includes('schema cache') || msg.includes('could not find')
+}
+
+async function resolveSlotPostId(slot: SlotRow): Promise<string> {
+  const direct = str(slot?.post_id)
+  if (direct) return direct
+  try {
+    const runs = await sbGetRows('auto_blog_runs', `select=post_id,state&slot_id=eq.${encodeURIComponent(str(slot?.id))}&order=started_at.desc&limit=5`)
+    for (const r of runs) {
+      const id = str(r?.post_id || (r?.state as Json)?.saved_post_id)
+      if (id) return id
+    }
+  } catch { /* ignore */ }
+  return ''
 }
 function siteUrl(): string {
   return (str(Deno.env.get('SITE_URL')) || SITE_FALLBACK).replace(/\/+$/, '')
@@ -588,10 +651,10 @@ function normalizeSettings(row: any): Settings {
   const imageStyle = ['illustration', 'photo', 'any'].includes(str(row?.image_style)) ? str(row?.image_style) as 'illustration' | 'photo' | 'any' : 'illustration'
   const pattern = normalizePattern(row?.pattern)
   const startDate = str(row?.start_date) || istDateKey(new Date())
-  const publishTime = /^([01]\d|2[0-3]):([0-5]\d)$/.test(str(row?.publish_time)) ? str(row?.publish_time) : '09:00'
+  const publishTime = /^([01]\d|2[0-3]):([0-5]\d)$/.test(str(row?.publish_time)) ? str(row?.publish_time) : '11:00'
   return {
     id: 1,
-    enabled: !!row?.enabled,
+    enabled: row?.enabled !== false,
     mode,
     run_hour: Math.min(23, Math.max(0, asInt(row?.run_hour, 9))),
     categories: cats.slice(0, 10),
@@ -643,6 +706,18 @@ async function patchRun(id: string, patch: Json): Promise<RunRow> {
   return (rows[0] || await getRun(id)) as RunRow
 }
 
+async function patchRunStrict(id: string, patch: Json): Promise<RunRow> {
+  const rows = await sbPatch('auto_blog_runs', `id=eq.${encodeURIComponent(id)}`, { ...patch, updated_at: nowIso() })
+  assertOneRow(rows, 'auto_blog_runs')
+  return rows[0] as RunRow
+}
+
+async function patchSettingsStrict(patch: Json): Promise<Settings> {
+  const rows = await sbPatch('auto_blog_settings', 'id=eq.1', { ...patch, updated_at: nowIso() })
+  assertOneRow(rows, 'auto_blog_settings')
+  return normalizeSettings(rows[0])
+}
+
 async function createRun(settings: Settings, extra: Json = {}): Promise<RunRow> {
   const row = await sbInsert('auto_blog_runs', {
     status: 'pending',
@@ -654,6 +729,7 @@ async function createRun(settings: Settings, extra: Json = {}): Promise<RunRow> 
     updated_at: nowIso(),
     ...extra,
   })
+  if (!row || !str(row.id)) throw new Error('Database insert affected 0 row(s) in auto_blog_runs; expected exactly 1.')
   return row as RunRow
 }
 
@@ -697,9 +773,24 @@ async function patchSlot(id: string, patch: Json): Promise<SlotRow | null> {
     const rows = await sbPatch('auto_blog_slots', `id=eq.${encodeURIComponent(id)}`, { ...patch, updated_at: nowIso() })
     return rows[0] ? (normalizeSlot(rows[0]) as SlotRow) : null
   } catch (err) {
-    if (isMissingTableError(err)) return null
+    if (isMissingTableError(err) && !isMissingColumnError(err)) return null
     throw err
   }
+}
+
+async function patchSlotStrict(id: string, patch: Json): Promise<SlotRow> {
+  const rows = await sbPatch('auto_blog_slots', `id=eq.${encodeURIComponent(id)}`, { ...patch, updated_at: nowIso() })
+  assertOneRow(rows, 'auto_blog_slots')
+  return normalizeSlot(rows[0]) as SlotRow
+}
+
+async function findSlotRun(slotId: string): Promise<RunRow | null> {
+  if (!slotId) return null
+  const id = encodeURIComponent(slotId)
+  const rows = await sbGetRows('auto_blog_runs', `select=*&slot_id=eq.${id}&status=in.(pending,running)&order=created_at.desc&limit=1`)
+  if (rows.length) return rows[0] as RunRow
+  const legacy = await sbGetRows('auto_blog_runs', `select=*&state->>slot_id=eq.${id}&status=in.(pending,running)&order=created_at.desc&limit=1`)
+  return (legacy[0] as RunRow) || null
 }
 
 async function listSlots(limit = 14): Promise<SlotRow[]> {
@@ -798,31 +889,32 @@ type SerpItem = { title: string; snippet: string; source: string; link: string; 
 
 async function serpSearch(query: string): Promise<{ items: SerpItem[]; used: number; note: string }> {
   const key = Deno.env.get('SERPAPI_KEY') || ''
-  if (!key) return { items: [], used: 0, note: 'SERPAPI_KEY missing; skipped research.' }
+  if (!key) return { items: [], used: 0, note: 'SERPAPI_KEY missing. Continuing without research.' }
   const q = encodeURIComponent(query)
-  // try google_news first
-  const newsUrl = `https://serpapi.com/search.json?engine=google_news&q=${q}&api_key=${encodeURIComponent(key)}`
-  const r1 = await fetch(newsUrl)
-  const d1 = await readJson(r1)
-  if (!r1.ok) {
-    const msg = str((d1 as any)?.error) || `SerpApi error (${r1.status})`
-    throw new Error(msg)
-  }
-  let items = pickSerpNews(d1)
-  let used = 1
-  if (!items.length) {
-    // fallback to google web results last week
-    const webUrl = `https://serpapi.com/search.json?engine=google&q=${q}&tbs=qdr:w&api_key=${encodeURIComponent(key)}`
-    const r2 = await fetch(webUrl)
-    const d2 = await readJson(r2)
-    if (!r2.ok) {
-      const msg = str((d2 as any)?.error) || `SerpApi error (${r2.status})`
-      throw new Error(msg)
+  const url = `https://serpapi.com/search.json?engine=google_news&q=${q}&api_key=${encodeURIComponent(key)}`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), SERP_TIMEOUT_MS)
+  try {
+    const res = await fetch(url, { signal: controller.signal })
+    const data = await readJson(res)
+    if (!res.ok) {
+      const raw = str((data as any)?.error) || `HTTP ${res.status}`
+      const clean = raw.replace(/api_key=[^\s&]+/gi, 'api_key=REDACTED').slice(0, 180)
+      return { items: [], used: 0, note: `SerpApi failed (${res.status}): ${clean}. Continuing without research.` }
     }
-    items = pickSerpOrganic(d2)
-    used = 2
+    const items = pickSerpNews(data)
+    return {
+      items: items.slice(0, 5),
+      used: 1,
+      note: items.length ? `Found ${items.length} research items.` : 'No SerpApi results; using general knowledge.',
+    }
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : 'request failed'
+    const clean = raw.replace(/api_key=[^\s&]+/gi, 'api_key=REDACTED').slice(0, 180)
+    return { items: [], used: 0, note: `SerpApi unavailable (${clean}). Continuing without research.` }
+  } finally {
+    clearTimeout(timer)
   }
-  return { items: items.slice(0, 5), used, note: items.length ? `Found ${items.length} research items.` : 'No SerpApi results; using evergreen topic.' }
 }
 
 function pickSerpNews(data: any): SerpItem[] {
@@ -1078,35 +1170,39 @@ async function findBestPixabayImage(opts: {
   for (const t of preferredTypes) pushPass(undefined, t, 'd')
   pushPass(undefined, 'all', 'd')
 
-  for (const q of (opts.queries.length ? opts.queries : DEFAULT_IMAGE_QUERIES.slice(0, 4))) {
-    for (const pass of passes) {
-      const label = `q="${q}" cat=${pass.category || 'any'} type=${pass.imageType || 'all'}`
-      if (!tried.includes(label)) tried.push(label)
-      let hits: any[] = []
-      try {
-        hits = await pixabaySearch({ q, category: pass.category, imageType: pass.imageType })
-      } catch (err) {
-        if (tried.length >= 24) return { picks: found, tried, note: `Pixabay search failed: ${err instanceof Error ? err.message : 'error'}` }
-        continue
-      }
-      for (const hit of hits) {
-        const pick = makePixabayPick(hit, opts.title, opts.focusKeyword)
-        if (!pick || seenIds.has(pick.id)) continue
-        if (disallow.has(String(pick.id))) continue
-        if (!opts.allowPeople && hasPeopleTag(pick.tags)) continue
-        if (pick.score < minScore) continue
-        seenIds.add(pick.id)
-        found.push(pick)
-        if (found.length >= maxPicks) {
+  const queries = opts.queries.length ? opts.queries : DEFAULT_IMAGE_QUERIES.slice(0, 4)
+  const tiers = Array.from(new Set([Math.max(0, minScore), 1, 0]))
+  for (const tier of tiers) {
+    for (const q of queries) {
+      for (const pass of passes) {
+        const label = `q="${q}" cat=${pass.category || 'any'} type=${pass.imageType || 'all'}`
+        if (!tried.includes(label)) tried.push(label)
+        let hits: any[] = []
+        try {
+          hits = await pixabaySearch({ q, category: pass.category, imageType: pass.imageType })
+        } catch {
+          continue
+        }
+        for (const hit of hits) {
+          const pick = makePixabayPick(hit, opts.title, opts.focusKeyword)
+          if (!pick || seenIds.has(pick.id)) continue
+          if (disallow.has(String(pick.id))) continue
+          if (!opts.allowPeople && hasPeopleTag(pick.tags)) continue
+          if (pick.score < tier) continue
+          seenIds.add(pick.id)
+          found.push(pick)
+          if (found.length >= maxPicks) {
+            found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
+            return { picks: found, tried, note: `Found ${found.length} image candidate(s).` }
+          }
+        }
+        if (tried.length >= 80) {
           found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
-          return { picks: found, tried, note: `Found ${found.length} image candidate(s).` }
+          return { picks: found, tried, note: found.length ? `Found ${found.length} image candidate(s).` : 'No good image found.' }
         }
       }
-      if (tried.length >= 40) {
-        found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
-        return { picks: found, tried, note: found.length ? `Found ${found.length} image candidate(s).` : 'No good image found.' }
-      }
     }
+    if (found.length) break
   }
   found.sort((a, b) => b.score - a.score || b.downloads - a.downloads || b.likes - a.likes)
   return { picks: found, tried, note: found.length ? `Found ${found.length} image candidate(s).` : 'No good image found.' }
@@ -1151,6 +1247,44 @@ async function uploadCoverToStorage(slug: string, srcUrl: string, pixabayId: num
   const path = `blog/${cleanSlug}-${suffix}.${ext}`
   await sbUpload('portfolio', path, bytes, contentType || 'image/jpeg')
   return sbPublicUrl('portfolio', path)
+}
+
+function hashString(s: string): number {
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) }
+  return Math.abs(h >>> 0)
+}
+
+function wrapCoverTitle(title: string, maxChars = 26): string[] {
+  const words = str(title).split(/\s+/).filter(Boolean)
+  const lines: string[] = []
+  let line = ''
+  for (const w of words) {
+    if (line && (line.length + 1 + w.length) > maxChars) { lines.push(line); line = w }
+    else line = line ? `${line} ${w}` : w
+  }
+  if (line) lines.push(line)
+  return lines.slice(0, 3)
+}
+
+function generateTopicCover(state: Json): { bytes: Uint8Array; path: string; sourceId: string } {
+  const title = str(state.title) || 'Auto Blog'
+  const category = str(state.category) || 'Technology'
+  const focus = str(state.focus_keyword) || category
+  const seed = hashString(`${title}|${category}|${focus}|${str(state.slug)}`)
+  const hue = seed % 360
+  const hue2 = (hue + 58) % 360
+  const titleSvg = wrapCoverTitle(title).map((l, i) => `<text x="72" y="${300 + i * 62}" font-family="Arial,Helvetica,sans-serif" font-size="46" font-weight="700" fill="#ffffff">${escapeHtml(l)}</text>`).join('')
+  const circles = Array.from({ length: 6 }, (_, i) => {
+    const cx = 760 + ((seed >> (i * 3)) % 340)
+    const cy = 110 + ((seed >> (i * 4)) % 420)
+    const r = 40 + ((seed >> (i * 2)) % 90)
+    return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="hsla(${hue2 + i * 15},85%,65%,0.22)" stroke="hsla(${hue2},90%,80%,0.45)" stroke-width="2"/>`
+  }).join('')
+  const badgeWidth = Math.min(520, category.length * 14 + 60)
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="hsl(${hue},65%,22%)"/><stop offset="100%" stop-color="hsl(${hue2},70%,38%)"/></linearGradient></defs><rect width="1200" height="630" fill="url(#g)"/>${circles}<rect x="72" y="72" width="${badgeWidth}" height="44" rx="22" fill="rgba(255,255,255,0.16)"/><text x="96" y="102" font-family="Arial,Helvetica,sans-serif" font-size="22" font-weight="600" fill="#ffffff">${escapeHtml(clamp(category.toUpperCase(), 36))}</text>${titleSvg}<text x="72" y="560" font-family="Arial,Helvetica,sans-serif" font-size="20" fill="rgba(255,255,255,0.82)">Sachin Moun · ${escapeHtml(clamp(focus, 45))}</text></svg>`
+  const path = `blog/${seoSlug(str(state.slug) || title) || 'post'}-${seed.toString(36)}.svg`
+  return { bytes: new TextEncoder().encode(svg), path, sourceId: `svg-${seed.toString(36)}` }
 }
 
 async function recordUsedImage(pick: PixabayPick, postId: string | null, storagePath: string): Promise<void> {
@@ -1299,7 +1433,9 @@ function seoPrompt(state: Json, fullMarkdown: string): string {
 }
 
 // ---------- step implementations ----------
-async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
+type StepResult = { state: Json; step: string; message: string; status?: string; extra?: Json; done?: boolean }
+
+async function stepTopic(run: RunRow, settings: Settings): Promise<StepResult> {
   const state0 = (run.state || {}) as Json
   const slotId = str((run as any).slot_id || state0.slot_id)
   let slot: SlotRow | null = null
@@ -1309,13 +1445,12 @@ async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
   const category = str(slot?.category) || str(state0.category) || cats[idx]
   const nextIndex = (idx + 1) % cats.length
 
-  // monthly counter reset
   const mKey = monthKey(new Date())
   let serpMonth = settings.serp_month || mKey
   let serpUsed = settings.serp_used || 0
   if (serpMonth !== mKey) { serpMonth = mKey; serpUsed = 0 }
 
-  await patchSettings({ last_category_index: nextIndex, serp_month: serpMonth, serp_used: serpUsed })
+  await patchSettingsStrict({ last_category_index: nextIndex, serp_month: serpMonth, serp_used: serpUsed })
 
   const state: Json = {
     ...state0,
@@ -1324,6 +1459,7 @@ async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
     language: settings.language || 'English',
     serp_month: serpMonth,
     serp_used_before: serpUsed,
+    serp_done: false,
     serp_calls: 0,
     research_items: [],
     research_note: '',
@@ -1336,74 +1472,24 @@ async function stepTopic(run: RunRow, settings: Settings): Promise<Json> {
     custom_topic: str(slot?.custom_topic || state0.custom_topic) || '',
   }
 
-  if (slotId) await patchSlot(slotId, { status: 'preparing', run_id: run.id, message: 'Preparing content...' })
+  if (slotId) await patchSlotStrict(slotId, { status: 'preparing', run_id: run.id, message: 'Preparing content...' })
 
-  await patchRun(run.id, {
-    status: 'running',
-    step: 'research',
-    topic: state.custom_topic || category,
-    message: `Category picked: ${category}. Starting research...`,
-    state,
-    retries: 0,
-  })
-  return { state, message: `Category selected: ${category}` }
-}
-
-async function stepResearch(run: RunRow, settings: Settings): Promise<Json> {
-  const state = (run.state || {}) as Json
-  const category = str(state.category) || (settings.categories[0] || DEFAULT_CATEGORIES[0])
-
-  const mKey = monthKey(new Date())
-  let serpMonth = str(state.serp_month) || settings.serp_month || mKey
-  let serpUsed = asInt(state.serp_used_before, settings.serp_used || 0)
-  if (serpMonth !== mKey) { serpMonth = mKey; serpUsed = 0 }
-
-  let research: SerpItem[] = []
-  let serpCalls = 0
-  let researchNote = 'Research skipped (disabled or limit reached).'
-  const canSerp = settings.use_serpapi && !!Deno.env.get('SERPAPI_KEY') && (serpUsed + 2) <= 240
-  if (canSerp) {
-    try {
-      const r = await serpSearch(`${category} beginner tips`)
-      research = r.items
-      serpCalls = r.used
-      researchNote = r.note
-    } catch (err) {
-      research = []
-      serpCalls = 0
-      researchNote = `SerpApi failed, continuing without research: ${err instanceof Error ? err.message : 'error'}`
-    }
-  } else if (settings.use_serpapi && !!Deno.env.get('SERPAPI_KEY') && serpUsed >= 240) {
-    researchNote = 'SerpApi monthly limit reached (240). Continuing without research.'
-  } else if (!Deno.env.get('SERPAPI_KEY')) {
-    researchNote = 'SERPAPI_KEY missing. Continuing without research.'
-  }
-
-  const newSerpUsed = serpUsed + serpCalls
-  await patchSettings({ serp_month: serpMonth, serp_used: newSerpUsed })
-
-  // pick topic with Groq using research (or honor slot custom topic)
-  const recent = await recentTitles(100)
-  const customTopic = str((state as any).custom_topic)
+  const customTopic = str(state.custom_topic)
   let title = ''
   let focus = ''
   let targetReader = 'Beginners'
   let imageQuery = ''
-  let usedResearch: SerpItem[] = []
   let finalImageQueries: string[] = []
   if (customTopic) {
     title = clamp(customTopic, 90)
     focus = clamp(title.split(' ').slice(0, 5).join(' '), 80)
-    usedResearch = []
     imageQuery = category.split(/\s+/).slice(0, 2).join(' ')
     finalImageQueries = buildImageQueries({ ...state, title, focus_keyword: focus, category, image_query: imageQuery })
-    researchNote = researchNote ? `${researchNote} Custom topic used.` : 'Custom topic used.'
   } else {
-    const prompt = topicPrompt(category, str(state.language) || settings.language, research, recent, settings.extra_instructions)
+    const recent = await recentTitles(100)
+    const prompt = topicPrompt(category, str(state.language) || settings.language, [], recent, settings.extra_instructions)
     const raw = await callAI(systemPrompt(str(state.language) || settings.language, settings.extra_instructions), prompt, true)
     const data = parseJsonText(raw)
-    const allowed = new Set(research.map((r) => r.link))
-    usedResearch = cleanSources(data.research_used).filter((r) => allowed.has(r.link))
     title = clamp(data.title, 90)
     if (!title || title.length < 20) throw new Error('AI did not return a valid topic title.')
     focus = clamp(data.focus_keyword, 80) || clamp(title.split(' ').slice(0, 4).join(' '), 80)
@@ -1420,22 +1506,57 @@ async function stepResearch(run: RunRow, settings: Settings): Promise<Json> {
     target_reader: targetReader,
     image_query: imageQuery,
     image_queries: finalImageQueries,
-    research_items: usedResearch,
-    research_note: researchNote,
+  }
+  return { state: nextState, step: 'research', status: 'running', message: `Topic selected: ${title}. Starting research...`, extra: { topic: title } }
+}
+
+async function stepResearch(run: RunRow, settings: Settings): Promise<StepResult> {
+  const state = (run.state || {}) as Json
+  const category = str(state.category) || (settings.categories[0] || DEFAULT_CATEGORIES[0])
+  const title = str(state.title) || str(run.topic) || category
+
+  const mKey = monthKey(new Date())
+  let serpMonth = str(state.serp_month) || settings.serp_month || mKey
+  let serpUsed = asInt(state.serp_used_before, settings.serp_used || 0)
+  if (serpMonth !== mKey) { serpMonth = mKey; serpUsed = 0 }
+
+  let research: SerpItem[] = []
+  let serpCalls = 0
+  let serpNote = 'Research skipped (disabled or limit reached).'
+  let newSerpUsed = serpUsed
+
+  if (!state.serp_done) {
+    await patchRunStrict(run.id, { state: { ...state, serp_done: true } })
+    const canSerp = settings.use_serpapi && !!Deno.env.get('SERPAPI_KEY') && (serpUsed + 1) <= SERP_MONTHLY_LIMIT
+    if (canSerp) {
+      const r = await serpSearch(`${title} ${category} beginner tips`)
+      research = r.items
+      serpCalls = r.used
+      serpNote = r.note
+      if (serpCalls > 0) {
+        newSerpUsed = serpUsed + serpCalls
+        await patchSettingsStrict({ serp_month: serpMonth, serp_used: newSerpUsed })
+      }
+    } else if (!settings.use_serpapi) {
+      serpNote = 'SerpApi disabled in settings. Continuing without research.'
+    } else if (!Deno.env.get('SERPAPI_KEY')) {
+      serpNote = 'SERPAPI_KEY missing. Continuing without research.'
+    } else {
+      serpNote = `SerpApi monthly limit reached (${SERP_MONTHLY_LIMIT}). Continuing without research.`
+    }
+  } else {
+    serpNote = str(state.serp_note) || 'Research already attempted for this run; continuing without another SerpApi call.'
+  }
+
+  const nextState: Json = {
+    ...state,
+    research_items: research,
+    research_note: serpNote,
+    serp_done: true,
     serp_calls: serpCalls,
     serp_used_after: newSerpUsed,
   }
-
-  await patchRun(run.id, {
-    status: 'running',
-    step: 'outline',
-    topic: title,
-    serp_used: serpCalls > 0,
-    message: `Topic picked: ${title}. ${researchNote}`,
-    state: nextState,
-    retries: 0,
-  })
-  return { state: nextState, message: `Topic ready: ${title}` }
+  return { state: nextState, step: 'outline', status: 'running', message: `Research done: ${serpNote}`, extra: { serp_used: serpCalls > 0 } }
 }
 
 async function stepOutline(run: RunRow, settings: Settings): Promise<Json> {
@@ -1447,18 +1568,16 @@ async function stepOutline(run: RunRow, settings: Settings): Promise<Json> {
   const finalH2 = h2.length >= 3 ? h2 : [`What is ${str(state.focus_keyword) || 'this topic'}`, `Why it matters`, `How to get started`, `Common mistakes to avoid`, `Tips for beginners`]
   const sections: Array<{ kind: string; h2?: string }> = [{ kind: 'intro' }, ...finalH2.map((x) => ({ kind: 'h2', h2: x })), { kind: 'conclusion' }]
   const nextState = { ...state, outline: finalH2, sections, section_index: 0, draft_so_far: '' }
-  await patchRun(run.id, { status: 'running', step: 'section', state: nextState, message: `Outline ready (${finalH2.length} sections).`, retries: 0 })
-  return { state: nextState }
+  return { state: nextState, step: 'sections', status: 'running', message: `Outline ready (${finalH2.length} sections).` }
 }
 
-async function stepSection(run: RunRow, settings: Settings): Promise<Json> {
+async function stepSections(run: RunRow, settings: Settings): Promise<StepResult> {
   const state = (run.state || {}) as Json
   const sections = Array.isArray(state.sections) ? state.sections as any[] : []
   const idx = asInt(state.section_index, 0)
   if (!sections.length) throw new Error('Missing outline sections.')
   if (idx >= sections.length) {
-    await patchRun(run.id, { step: 'seo', status: 'running', message: 'All sections written.', retries: 0 })
-    return { state }
+    return { state, step: 'seo_fields', status: 'running', message: 'All sections written.' }
   }
   const sec = sections[idx] || {}
   const prompt = sectionPrompt(state, { kind: str(sec.kind) || 'h2', h2: str(sec.h2), index: idx, total: sections.length })
@@ -1485,9 +1604,8 @@ async function stepSection(run: RunRow, settings: Settings): Promise<Json> {
   const combined = prev ? `${prev}\n\n${md.trim()}` : md.trim()
   const nextIndex = idx + 1
   const nextState = { ...state, draft_so_far: combined, section_index: nextIndex }
-  const nextStep = nextIndex >= sections.length ? 'seo' : 'section'
-  await patchRun(run.id, { state: nextState, step: nextStep, status: 'running', message: `Section ${nextIndex}/${sections.length} done.`, retries: 0 })
-  return { state: nextState }
+  const nextStep = nextIndex >= sections.length ? 'seo_fields' : 'sections'
+  return { state: nextState, step: nextStep, status: 'running', message: `Section ${nextIndex}/${sections.length} done.` }
 }
 
 function buildSourcesMarkdown(state: Json): string {
@@ -1513,7 +1631,25 @@ function buildCoverCreditMarkdown(state: Json): string | null {
   return `Cover image: photo by [${user}](${page}) on [Pixabay](https://pixabay.com/)`
 }
 
-async function stepSeo(run: RunRow, settings: Settings): Promise<Json> {
+function addInternalPortfolioLinks(md: string): string {
+  let out = str(md).trim()
+  const base = siteUrl().replace(/\/+$/, '')
+  const workLink = `[selected work in my portfolio](${base}/#work)`
+  const serviceLink = `[AI and automation services](${base}/#services)`
+  const workSentence = `If you want to see these ideas in real builds, browse ${workLink}.`
+  const serviceSentence = `For hands-on help applying this step by step, explore my ${serviceLink}.`
+  if (!out.includes(`${base}/#work`)) {
+    const placed = out.replace(/(^##\s+[^\n]+\n)([\s\S]*?\n\n)/m, (_m, h: string, body: string) => `${h}${body}${workSentence}\n\n`)
+    out = placed !== out ? placed : `${workSentence}\n\n${out}`
+  }
+  if (!out.includes(`${base}/#services`)) {
+    if (/^##\s+Sources\b/im.test(out)) out = out.replace(/^##\s+Sources\b/im, `${serviceSentence}\n\n## Sources`)
+    else out = `${out}\n\n${serviceSentence}`
+  }
+  return out.replace(/\n{3,}/g, '\n\n').trim()
+}
+
+async function stepSeoFields(run: RunRow, settings: Settings): Promise<StepResult> {
   const state = (run.state || {}) as Json
   let draft = str(state.draft_so_far).trim()
   if (!draft) throw new Error('Draft is empty before SEO step.')
@@ -1565,8 +1701,7 @@ async function stepSeo(run: RunRow, settings: Settings): Promise<Json> {
     faq: faq.length ? faq : defaultFaq(str(state.title), str(state.focus_keyword)),
     facts,
   }
-  await patchRun(run.id, { state: nextState, step: 'image', status: 'running', message: 'SEO fields ready.', retries: 0 })
-  return { state: nextState }
+  return { state: nextState, step: 'image', status: 'running', message: 'SEO fields ready.' }
 }
 
 function defaultFaq(title: string, keyword: string): Array<{ q: string; a: string }> {
@@ -1578,7 +1713,7 @@ function defaultFaq(title: string, keyword: string): Array<{ q: string; a: strin
   ]
 }
 
-async function stepImage(run: RunRow, settings: Settings): Promise<Json> {
+async function stepImage(run: RunRow, settings: Settings): Promise<StepResult> {
   const state = (run.state || {}) as Json
   const queries = buildImageQueries(state)
   const usedIds = await getUsedPixabayIds()
@@ -1599,9 +1734,9 @@ async function stepImage(run: RunRow, settings: Settings): Promise<Json> {
     })
     image = r.picks[0] || null
     tried = r.tried
-    note = image ? `Image selected (score ${image.score}) for "${queries[0] || 'query'}".` : 'No good image found.'
+    note = image ? `Image selected (score ${image.score}) for "${queries[0] || 'query'}".` : 'No unused Pixabay match; using topic cover.'
   } catch (err) {
-    note = `Pixabay lookup failed: ${err instanceof Error ? err.message : 'error'}`
+    note = `Pixabay lookup failed (${err instanceof Error ? err.message : 'error'}); using topic cover.`
   }
 
   let coverUrl: string | null = null
@@ -1616,10 +1751,21 @@ async function stepImage(run: RunRow, settings: Settings): Promise<Json> {
       coverAlt = buildCoverAltText(state.title, state.focus_keyword, image.tags, state.cover_alt)
       note = `Image uploaded to Storage (${image.user}, #${image.id}).`
     } catch (err) {
-      note = `Image download/upload failed: ${err instanceof Error ? err.message : 'error'}`
-      coverUrl = null
-      imageCredit = null
-      coverSourceId = null
+      note = `Pixabay upload failed (${err instanceof Error ? err.message : 'error'}); using direct photo URL.`
+      coverUrl = image.imageUrl
+      imageCredit = { user: image.user, pageUrl: image.pageUrl }
+      coverSourceId = String(image.id)
+    }
+  }
+  if (!coverUrl) {
+    const generated = generateTopicCover(state)
+    try {
+      await sbUpload('portfolio', generated.path, generated.bytes, 'image/svg+xml')
+      coverUrl = sbPublicUrl('portfolio', generated.path)
+      coverSourceId = generated.sourceId
+      note = `Topic-specific cover generated for "${str(state.title) || 'post'}".`
+    } catch (err) {
+      note = `Cover upload failed: ${err instanceof Error ? err.message : 'error'}`
     }
   }
 
@@ -1644,8 +1790,13 @@ async function stepImage(run: RunRow, settings: Settings): Promise<Json> {
     cover_alt: coverAlt,
     image_missing: !coverUrl,
   }
-  await patchRun(run.id, { state: nextState, step: 'save', status: 'running', image_credit: imageCredit ? `${imageCredit.user} (${imageCredit.pageUrl})` : null, message: note, retries: 0 })
-  return { state: nextState }
+  return {
+    state: nextState,
+    step: 'save',
+    status: 'running',
+    message: note,
+    extra: { image_credit: imageCredit ? `${imageCredit.user} (${imageCredit.pageUrl})` : null },
+  }
 }
 
 function contentChecks(state: Json): { ok: boolean; reasons: string[] } {
@@ -1661,7 +1812,7 @@ function contentChecks(state: Json): { ok: boolean; reasons: string[] } {
   return { ok: reasons.length === 0, reasons }
 }
 
-async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
+async function stepSave(run: RunRow, settings: Settings): Promise<StepResult> {
   const state = (run.state || {}) as Json
   const title = str(state.title)
   const slug = await ensureUniqueSlug(str(state.slug) || title)
@@ -1676,6 +1827,7 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     md = `${md}\n\nCover image: photo by [${str(credit.user)}](${str(credit.pageUrl)}) on [Pixabay](https://pixabay.com/)`
   }
   if (!md.includes('/#contact')) md = md + '\n\n[Contact me](/#contact)'
+  md = addInternalPortfolioLinks(md)
 
   const slotId = str((run as any).slot_id || (state as any).slot_id)
   const slotTarget = normalizeTarget((state as any).slot_target || 'portfolio')
@@ -1687,8 +1839,14 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
     if (existingSlot?.post_id) {
       const existingPost = await sbGetSingle('blog_posts', `select=id,status,slug,title&id=eq.${encodeURIComponent(str(existingSlot.post_id))}`)
       if (existingPost) {
-        await patchRun(run.id, { status: str(existingSlot.status) === 'ready' ? 'done' : 'needs_approval', step: 'save', post_id: existingSlot.post_id, message: 'Post already exists for this slot.', finished_at: nowIso() })
-        return { state, done: true, terminal: 'done', post_id: existingSlot.post_id, slot_id: slotId }
+        return {
+          state,
+          step: 'save',
+          status: str(existingSlot.status) === 'ready' ? 'done' : 'needs_approval',
+          message: 'Post already exists for this slot.',
+          done: true,
+          extra: { post_id: existingSlot.post_id },
+        }
       }
     }
   }
@@ -1696,9 +1854,8 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
   // one final duplicate guard
   if (await hasDuplicateTitle(title)) {
     const msg = `Duplicate title detected: ${title}`
-    await patchRun(run.id, { status: 'failed', step: 'save', message: msg, finished_at: nowIso() })
-    if (slotId) await patchSlot(slotId, { status: 'failed', run_id: run.id, message: msg })
-    return { state, done: true, terminal: 'failed' }
+    if (slotId) await patchSlotStrict(slotId, { status: 'failed', run_id: run.id, message: msg })
+    return { state, step: 'save', status: 'failed', message: msg, done: true }
   }
 
   const checks = contentChecks({ ...state, draft_so_far: md })
@@ -1787,6 +1944,7 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
   }
 
   const post = await sbInsert('blog_posts', payload)
+  if (!post || !str(post.id)) throw new Error('Database insert affected 0 row(s) in blog_posts; expected exactly 1.')
 
   if (coverSourceId && coverUrl) {
     await recordUsedImage(
@@ -1797,83 +1955,216 @@ async function stepSave(run: RunRow, settings: Settings): Promise<Json> {
   }
 
   if (slotId) {
-    await patchSlot(slotId, { status: slotStatus, run_id: run.id, post_id: str((post as any)?.id) || null, message })
+    await patchSlotStrict(slotId, { status: slotStatus, run_id: run.id, post_id: str((post as any)?.id) || null, message })
   }
 
-  await patchRun(run.id, {
-    status: runStatus,
-    step: 'save',
-    post_id: str(post?.id) || null,
-    image_credit: imageCreditText,
-    message,
-    finished_at: now,
+  return {
     state: { ...state, saved_post_id: post?.id || null, saved_status: status, content_checks: checks, image_queries_tried: triedQueries, slot_id: slotId || null, slot_target: slotTarget },
-    retries: 0,
-  })
-
-  return { state, done: true, terminal: runStatus, post_id: post?.id || null, slot_id: slotId || null }
+    step: 'save',
+    status: runStatus,
+    message,
+    done: true,
+    extra: { post_id: str(post?.id) || null, image_credit: imageCreditText },
+  }
 }
 
 // ---------- dispatcher ----------
-async function runStep(run: RunRow, settings: Settings): Promise<Json> {
-  const step = str(run.step) || 'topic'
+async function runStep(run: RunRow, settings: Settings): Promise<StepResult> {
+  const step = normalizeStep(run.step)
   if (step === 'topic') return stepTopic(run, settings)
   if (step === 'research') return stepResearch(run, settings)
   if (step === 'outline') return stepOutline(run, settings)
-  if (step === 'section') return stepSection(run, settings)
-  if (step === 'seo') return stepSeo(run, settings)
+  if (step === 'sections') return stepSections(run, settings)
+  if (step === 'seo_fields') return stepSeoFields(run, settings)
   if (step === 'image') return stepImage(run, settings)
   if (step === 'save') return stepSave(run, settings)
-  // unknown step: reset to topic
-  await patchRun(run.id, { step: 'topic', status: 'pending', message: `Unknown step "${step}", reset to topic.` })
-  return { reset: true }
+  throw new Error(`Unknown step "${str(run.step)}" in run state.`)
 }
 
 async function processRun(run: RunRow, settings: Settings): Promise<Json> {
-  const current = await getRun(run.id)
-  if (!current) return { ok: false, reason: 'db_error', message: 'Run not found.', error: 'Run not found.' }
-  if (['done', 'failed', 'needs_approval'].includes(str(current.status))) {
-    return { ok: true, run_id: current.id, status: current.status, step: current.step, message: current.message || 'Run already finished.', done: true }
-  }
-  const lock = await acquireRunLock(current.id)
-  if (!lock.ok) return { ok: true, run_id: current.id, status: current.status, step: current.step, skipped: 'locked', reason: 'locked', locked_until: lock.lockedUntil || null, message: 'Another step is running for this slot. Please wait a moment and retry.' }
+  const stepBefore = normalizeStep(run.step)
+  const slotId = str((run as any)?.slot_id || (run.state as Json)?.slot_id)
   try {
-    await patchRun(current.id, { status: 'running', message: `Running step: ${str(current.step) || 'topic'}` })
-    const before = (await getRun(current.id)) as RunRow
-    const result = await runStep(before, settings)
-    const after = await getRun(current.id)
-    await releaseRunLock(current.id)
-    const status = str(after?.status || 'running')
-    return {
-      ok: true,
-      run_id: current.id,
-      status,
-      step: after?.step || null,
-      topic: after?.topic || null,
-      post_id: after?.post_id || null,
-      slot_id: (after as any)?.slot_id || (current as any)?.slot_id || null,
-      message: after?.message || str((result as any)?.message) || 'Step completed.',
-      image_credit: after?.image_credit || null,
-      done: ['done', 'failed', 'needs_approval'].includes(status),
+    const current = await getRun(run.id)
+    if (!current) {
+      const msg = `Run ${run.id} not found.`
+      return { ok: false, done: true, reason: 'db_error', message: msg, error: msg, step_before: stepBefore, step_after: stepBefore, run_id: run.id, slot_id: slotId || null }
+    }
+    const currentStep = normalizeStep(current.step)
+    const state = (current.state || {}) as Json
+    const rawAttempts = state.attempts && typeof state.attempts === 'object' ? state.attempts as Record<string, unknown> : {}
+    const attempts: Record<string, number> = {}
+    for (const [k, v] of Object.entries(rawAttempts)) {
+      const n = Number(v)
+      if (Number.isFinite(n)) attempts[k] = n
+    }
+    const attemptKey = attemptKeyFor(currentStep, state)
+    const attempt = Number(attempts[attemptKey] || 0) + 1
+
+    const failStuck = async (lastError: string, stateOverride?: Json): Promise<Json> => {
+      const msg = `Stopped: ${currentStep} did not finish. Last error: ${lastError}`.slice(0, 900)
+      await patchRunStrict(current.id, {
+        status: 'failed',
+        step: currentStep,
+        retries: attempt,
+        finished_at: nowIso(),
+        message: msg,
+        state: { ...(stateOverride || state), last_error: lastError },
+      })
+      if (slotId) await patchSlotStrict(slotId, { status: 'planned', run_id: null, message: 'Reset to planned after stuck step.' })
+      return {
+        ok: false,
+        done: true,
+        reason: `step_stuck:${currentStep}`,
+        step_before: stepBefore,
+        step_after: currentStep,
+        status: 'failed',
+        run_id: current.id,
+        slot_id: slotId || null,
+        attempts: attempt,
+        message: msg,
+        error: msg,
+      }
+    }
+
+    if (['done', 'failed', 'needs_approval'].includes(str(current.status))) {
+      return {
+        ok: true,
+        done: true,
+        reason: 'ok',
+        run_id: current.id,
+        status: current.status,
+        step_before: stepBefore,
+        step_after: currentStep,
+        topic: current.topic || null,
+        post_id: current.post_id || null,
+        slot_id: (current as any).slot_id || slotId || null,
+        message: current.message || 'Run already finished.',
+      }
+    }
+
+    const lock = await acquireRunLock(current.id)
+    if (!lock.ok) {
+      return {
+        ok: true,
+        done: false,
+        reason: 'locked',
+        run_id: current.id,
+        status: current.status,
+        step_before: stepBefore,
+        step_after: currentStep,
+        skipped: 'locked',
+        locked_until: lock.lockedUntil || null,
+        slot_id: (current as any).slot_id || slotId || null,
+        message: 'Another step is running for this slot. Please wait a moment and retry.',
+      }
+    }
+
+    try {
+      const before: RunRow = { ...current, step: currentStep, state: { ...state, attempts: { ...attempts, [attemptKey]: attempt } } }
+      const result = await runStep(before, settings)
+      const stepAfter = normalizeStep(result.step || currentStep)
+      const messageAfter = str(result.message) || 'Step completed.'
+      const messageBefore = str(current.message)
+
+      if (stepAfter === currentStep && messageAfter && messageAfter === messageBefore) {
+        return await failStuck(messageAfter)
+      }
+
+      const nextState: Json = {
+        ...(result.state || {}),
+        attempts: {},
+        last_step: stepAfter,
+        last_message: messageAfter,
+        last_error: null,
+      }
+      const patch: Json = {
+        status: result.status || 'running',
+        step: stepAfter,
+        message: messageAfter,
+        state: nextState,
+        retries: 0,
+        ...(result.extra || {}),
+      }
+      if (result.done) patch.finished_at = nowIso()
+      await patchRunStrict(current.id, patch)
+      const after = await getRun(current.id)
+      if (!after || normalizeStep(after.step) !== stepAfter) {
+        throw new Error(`Database update for run ${current.id} did not persist step ${stepAfter}.`)
+      }
+      await releaseRunLock(current.id)
+      const status = str(after.status)
+      const afterState = (after.state || {}) as Json
+      return {
+        ok: true,
+        done: ['done', 'failed', 'needs_approval'].includes(status),
+        reason: 'ok',
+        run_id: current.id,
+        status,
+        step_before: stepBefore,
+        step_after: stepAfter,
+        section_index: asInt(afterState.section_index, 0),
+        sections_total: Array.isArray(afterState.sections) ? afterState.sections.length : 0,
+        topic: after.topic || null,
+        post_id: after.post_id || null,
+        slot_id: (after as any).slot_id || slotId || null,
+        message: str(after.message) || messageAfter,
+        image_credit: after.image_credit || null,
+      }
+    } catch (err) {
+      await releaseRunLock(current.id)
+      const msg = str((err as any)?.message || err) || 'Step failed.'
+      const reason = classifyError(err)
+      const rateLimited = isRateLimit(err)
+      const attemptsState: Json = { ...state, attempts: { ...attempts, [attemptKey]: attempt }, last_error: msg }
+      if (attempt >= STEP_ATTEMPT_LIMIT) {
+        return await failStuck(msg, attemptsState)
+      }
+      try {
+        await patchRunStrict(current.id, {
+          status: 'pending',
+          retries: attempt,
+          message: `Retrying (${attempt}/${STEP_ATTEMPT_LIMIT}): ${msg}`.slice(0, 500),
+          state: attemptsState,
+        })
+      } catch (dbErr) {
+        const dbMsg = `Database update failed while recording step error: ${str((dbErr as any)?.message || dbErr)}`.slice(0, 500)
+        return { ok: false, done: true, reason: 'db_error', message: dbMsg, error: dbMsg, step_before: stepBefore, step_after: currentStep, run_id: current.id, slot_id: slotId || null }
+      }
+      return {
+        ok: true,
+        done: false,
+        run_id: current.id,
+        status: 'pending',
+        step_before: stepBefore,
+        step_after: currentStep,
+        slot_id: (current as any).slot_id || slotId || null,
+        will_retry: true,
+        rate_limited: rateLimited,
+        retry_after_ms: rateLimited ? 20000 : undefined,
+        reason: rateLimited ? 'groq_rate_limited' : reason,
+        message: rateLimited
+          ? `Groq rate limit (429). Waiting 20s then retrying same step (${attempt}/${STEP_ATTEMPT_LIMIT}).`
+          : msg,
+        attempts: attempt,
+        section_index: asInt(state.section_index, 0),
+        sections_total: Array.isArray(state.sections) ? state.sections.length : 0,
+      }
     }
   } catch (err) {
-    await releaseRunLock(current.id)
-    const e = err as any
-    const msg = str(e?.message || err) || 'Step failed.'
-    const reason = classifyError(err)
-    const retries = asInt(current.retries, 0) + 1
-    if (isRateLimit(err)) {
-      await patchRun(current.id, { status: 'pending', retries: Math.min(retries, MAX_RETRIES), message: `Rate limited (429). Waiting then retry. ${msg}`.slice(0, 500) })
-      return { ok: true, run_id: current.id, status: 'pending', step: current.step, rate_limited: true, retry_after_ms: 20000, reason: 'groq_rate_limited', message: 'Groq rate limit (429). Waiting 20 seconds then retrying same step.' }
+    await releaseRunLock(run.id)
+    const msg = str((err as any)?.message || err) || 'Auto-blog step failed.'
+    return {
+      ok: false,
+      done: true,
+      reason: classifyError(err),
+      message: msg,
+      error: msg,
+      step_before: stepBefore,
+      step_after: stepBefore,
+      run_id: run.id,
+      slot_id: slotId || null,
     }
-    if (retries >= MAX_RETRIES) {
-      await patchRun(current.id, { status: 'failed', retries, finished_at: nowIso(), message: msg.slice(0, 500) })
-      const slotId = str((current as any)?.slot_id)
-      if (slotId) await patchSlot(slotId, { status: 'failed', run_id: current.id, message: msg.slice(0, 300) })
-      return { ok: false, run_id: current.id, status: 'failed', step: current.step, error: msg, message: msg, reason, retries, done: true }
-    }
-    await patchRun(current.id, { status: 'pending', retries, message: `Step failed, will retry (${retries}/${MAX_RETRIES}): ${msg}`.slice(0, 500) })
-    return { ok: false, run_id: current.id, status: 'pending', step: current.step, error: msg, message: msg, reason, retries, will_retry: true, done: false }
   }
 }
 
@@ -1991,7 +2282,7 @@ async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string })
   for (const slot of slots) {
     const slotTime = slot.scheduled_at ? new Date(slot.scheduled_at).getTime() : NaN
     if (!Number.isFinite(slotTime) || slotTime > now) continue
-    const postId = str(slot.post_id)
+    const postId = await resolveSlotPostId(slot)
     if (!postId) { await patchSlot(slot.id, { status: 'failed', message: 'Slot has no post_id.' }); results.push({ slot_id: slot.id, ok:false, error:'no post' }); continue }
     const post = await sbGetSingle('blog_posts', `select=id,status,published_at,publish_target,blogger_post_id,blogger_is_live,blogger_error,noindex,content_html,title&id=eq.${encodeURIComponent(postId)}`)
     if (!post) { await patchSlot(slot.id, { status: 'failed', message: 'Post not found.' }); results.push({ slot_id: slot.id, ok:false, error:'post not found' }); continue }
@@ -2071,27 +2362,43 @@ async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string })
   return ok({ published: results.filter(r=>r.ok).length, results })
 }
 
+async function finishRunLoop(run: RunRow, settings: Settings, budgetMs = 100000): Promise<{ result: Json; steps: number }> {
+  const startedAt = Date.now()
+  let result: Json = {}
+  let steps = 0
+  for (let i = 0; i < 20 && Date.now() - startedAt < budgetMs; i++) {
+    result = await processRun(run, settings)
+    steps += 1
+    if (result.done === true || result.ok === false || result.skipped === 'locked') break
+    if (result.rate_limited) {
+      const wait = Math.min(Number(result.retry_after_ms) || 20000, Math.max(0, budgetMs - (Date.now() - startedAt)))
+      if (wait <= 0) break
+      await sleep(wait)
+      continue
+    }
+    if (result.will_retry) await sleep(600)
+  }
+  return { result, steps }
+}
+
 async function handleTick(trigger: 'tick' | 'run', auth: { via: 'cron' | 'admin'; email?: string }) {
   const settings = await ensureSettings()
   const active = await findActiveRun()
 
   if (active) {
-    const result = await processRun(active, settings)
-    return json({ ...result, tick: true, continued: true }, 200)
+    const { result, steps } = await finishRunLoop(active, settings)
+    return json({ ...result, tick: true, continued: true, steps }, 200)
   }
 
-  // if scheduler is on: plan + prepare due + publish due
   const scheduleEnabled = !!settings.enabled && !settings.paused && !!settings.start_date
   if (scheduleEnabled) {
-    // 1) plan next 14 days (future only; planSlots skips past)
     try { await planSlots(settings, 14) } catch (err) { if (!isMissingTableError(err)) console.error('[auto-blog] planSlots', err) }
 
-    // 2) prepare due slot (one step only; runStep handles one step)
     const due = await dueSlotForPrepare(settings)
     if (due) {
       const run = await startSlotRun(due, settings)
-      const result = await processRun(run, settings)
-      return json({ ...result, tick: true, started_new: !due.run_id, slot_id: due.id, slot_date: due.slot_date, scheduled: true }, 200)
+      const { result, steps } = await finishRunLoop(run, settings)
+      return json({ ...result, tick: true, started_new: !due.run_id, slot_id: due.id, slot_date: due.slot_date, scheduled: true, steps }, 200)
     }
 
     // 3) publish due ready slots
@@ -2401,65 +2708,116 @@ async function handleResetStuck(body: Json) {
   return ok({ message: 'Stuck run cleared. Slot is back to planned.', slot_id: slot?.id || run?.slot_id || null, run_id: run?.id || null })
 }
 
+function prepareFail(message: string, reason: string, extra: Json = {}): Response {
+  const msg = str(message) || 'Could not prepare slot.'
+  return json({
+    ok: false,
+    step_before: null,
+    step_after: null,
+    message: msg,
+    error: msg,
+    done: true,
+    reason: str(reason) || 'db_error',
+    ...extra,
+  }, 200)
+}
+
 async function handlePrepare(body: Json) {
   const slotId = str((body as any).slot_id || (body as any).id)
-  if (!slotId) return bad('slot_id is required for prepare.', { reason: 'bad_request' })
+  if (!slotId) return prepareFail('slot_id is required for prepare.', 'bad_request')
+  const requestedRunId = str((body as any).run_id)
   let settings: Settings
   try { settings = await ensureSettings() } catch (err) {
-    return bad(err instanceof Error ? err.message : 'Could not read settings.', { reason: classifyError(err) })
+    return prepareFail(err instanceof Error ? err.message : 'Could not read settings.', classifyError(err), { slot_id: slotId })
   }
   const slot = await getSlot(slotId)
-  if (!slot) return bad('Slot not found.', { reason: 'db_error', slot_id: slotId })
-  if (['published'].includes(str(slot.status))) {
-    return ok({ done: true, slot_id: slotId, status: 'published', message: 'Slot is already published.' })
+  if (!slot) return prepareFail('Slot not found.', 'db_error', { slot_id: slotId })
+  if (str(slot.status) === 'published') {
+    return json({ ok: true, step_before: null, step_after: null, message: 'Slot is already published.', done: true, reason: 'ok', slot_id: slotId, status: 'published' }, 200)
   }
 
-  // ensure there is a run for this slot (create or resume)
-  let run: RunRow | null = null
-  if (slot.run_id) run = await getRun(slot.run_id)
-  if (run && ['done', 'needs_approval'].includes(str(run.status))) {
-    // run finished but slot not marked published/ready appropriately - report status
-    const freshSlot = await getSlot(slotId)
-    const st = str(freshSlot?.status || slot.status)
-    if (st === 'needs_approval' || st === 'ready') {
-      return ok({ done: true, run_id: run.id, slot_id: slotId, status: run.status, step: run.step, message: run.message || 'Waiting for review.', post_id: run.post_id || null })
+  try {
+    let run: RunRow | null = null
+    if (requestedRunId) {
+      const requested = await getRun(requestedRunId)
+      if (requested && (str((requested as any).slot_id) === slotId || str((requested.state as Json)?.slot_id) === slotId)) run = requested
     }
-    if (st === 'failed') {
-      return json({ ok: false, done: true, run_id: run.id, slot_id: slotId, status: 'failed', step: run.step, reason: reasonFromMessage(run.message || '', 'db_error'), message: run.message || 'Run failed.', error: run.message || 'Run failed.' }, 200)
-    }
-  }
-  if (!run || ['failed'].includes(str(run.status))) {
-    // create fresh run for this slot (manual prepare should work even if past due / previously failed)
-    try {
-      await patchSlot(slotId, { status: 'preparing', message: 'Preparing content...', run_id: null, post_id: str(slot.status) === 'needs_approval' ? (slot.post_id || null) : null })
-      const fresh = (await getSlot(slotId)) as SlotRow
-      run = await createRun(settings, { slot_id: slotId, message: `Run created for slot ${fresh?.slot_date || slot.slot_date}`, state: { slot_id: slotId, slot_target: normalizeTarget(fresh?.target || slot.target), slot_scheduled_at: str(fresh?.scheduled_at || slot.scheduled_at) || null, custom_topic: str(fresh?.custom_topic || slot.custom_topic) || '', category: str(fresh?.category || slot.category) || '' } })
-      await patchSlot(slotId, { status: 'preparing', run_id: run.id, message: 'Preparing content...' })
-    } catch (err) {
-      return bad(err instanceof Error ? err.message : 'Could not create run.', { reason: classifyError(err), slot_id: slotId })
-    }
-  } else {
-    // ensure slot marked preparing
-    try { await patchSlot(slotId, { status: 'preparing', run_id: run.id, message: run.message || 'Preparing content...' }) } catch { /* ignore */ }
-  }
+    if (!run && slot.run_id) run = await getRun(slot.run_id)
+    if (!run) run = await findSlotRun(slotId)
 
-  const result = await processRun(run, settings)
-  const slotAfter = await getSlot(slotId)
-  const payload: Json = {
-    ...result,
-    slot_id: slotId,
-    slot_status: slotAfter?.status || null,
-    slot_date: slotAfter?.slot_date || slot.slot_date,
-  }
-  // normalize failure shape
-  if ((result as any).ok === false) {
-    const reason = str((result as any).reason) || classifyError(new Error(str((result as any).message || (result as any).error)))
-    payload.reason = reason
-    payload.message = str((result as any).message || (result as any).error || 'Step failed.')
-    payload.error = payload.message
+    if (run && ['done', 'needs_approval', 'failed'].includes(str(run.status))) {
+      const step = normalizeStep(run.step)
+      const st = str(slot.status)
+      const msg = str(run.message) || 'Run finished.'
+      if (str(run.status) === 'failed' && requestedRunId === run.id && ['planned', 'preparing'].includes(st)) {
+        run = await patchRunStrict(run.id, {
+          status: 'pending',
+          locked_until: null,
+          finished_at: null,
+          message: `Retrying step: ${step}`,
+          state: { ...(run.state || {}), attempts: {}, last_error: null },
+        })
+      } else {
+        return json({
+          ok: str(run.status) !== 'failed',
+          step_before: step,
+          step_after: step,
+          message: msg,
+          error: msg,
+          done: true,
+          reason: str(run.status) === 'failed' ? reasonFromMessage(msg, 'step_failed') : 'ok',
+          run_id: run.id,
+          slot_id: slotId,
+          status: run.status,
+          step,
+          post_id: run.post_id || null,
+          slot_status: st,
+        }, 200)
+      }
+    }
+
+    if (!run) {
+      run = await createRun(settings, {
+        slot_id: slotId,
+        message: `Run created for slot ${slot.slot_date}`,
+        state: {
+          slot_id: slotId,
+          slot_target: normalizeTarget(slot.target),
+          slot_scheduled_at: str(slot.scheduled_at) || null,
+          custom_topic: str(slot.custom_topic) || '',
+          category: str(slot.category) || '',
+        },
+      })
+    }
+
+    await patchSlotStrict(slotId, { status: 'preparing', run_id: run.id, message: str(run.message) || 'Preparing content...' })
+
+    const result = await processRun(run, settings)
+    const slotAfter = await getSlot(slotId)
+    const stepBefore = normalizeStep(str(result.step_before) || run.step)
+    const stepAfter = normalizeStep(str(result.step_after) || run.step)
+    const message = str(result.message) || ''
+    const payload: Json = {
+      ...result,
+      ok: result.ok !== false,
+      step_before: stepBefore,
+      step_after: stepAfter,
+      message,
+      done: result.done === true,
+      run_id: run.id,
+      slot_id: slotId,
+      slot_status: slotAfter?.status || null,
+      slot_date: slotAfter?.slot_date || slot.slot_date,
+    }
+    if (result.ok === false) {
+      payload.reason = str(result.reason) || classifyError(new Error(message))
+      payload.error = message
+    }
     return json(payload, 200)
+  } catch (err) {
+    const msg = str((err as any)?.message || err) || 'Could not prepare slot.'
+    return prepareFail(msg, classifyError(err), { slot_id: slotId, run_id: requestedRunId || null })
   }
-  return json(payload, 200)
 }
 
 async function handleSlotPrepare(body: Json) {
@@ -2499,7 +2857,7 @@ async function handleSlotPostNow(body: Json, auth: { via: 'cron' | 'admin'; emai
   if (!id) return bad('Slot id missing.')
   const slot = await getSlot(id)
   if (!slot) return bad('Slot not found.')
-  const postId = str(slot.post_id)
+  const postId = await resolveSlotPostId(slot)
   if (!postId) return bad('Slot has no post yet. Prepare it first.')
   await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: nowIso(), updated_at: nowIso() })
   await patchSlot(id, { status: 'ready', scheduled_at: nowIso(), message: 'Post now requested.' })
@@ -2580,9 +2938,11 @@ Deno.serve(async (req: Request) => {
 
   const actionRaw = str(body.action).toLowerCase()
   const action = actionRaw || (body.force === true ? 'run' : 'run')
-  const log = (reason: string, extra: string = '') => {
-    try { console.log(`[auto-blog] action=${action} reason=${reason}${extra ? ' ' + extra : ''}`) } catch { /* ignore */ }
+  const log = (reason: string, stepBefore: string, stepAfter: string) => {
+    try { console.log(`[auto-blog] action=${action} step_before=${stepBefore || 'none'} step_after=${stepAfter || 'none'} reason=${reason}`) } catch { /* ignore */ }
   }
+  let logStepBefore = 'none'
+  let logStepAfter = 'none'
   try {
     let res: Response
     if (action === 'status') res = await handleStatus()
@@ -2607,14 +2967,16 @@ Deno.serve(async (req: Request) => {
     try {
       const clone = res.clone()
       const payload = await clone.json().catch(() => null) as any
-      const reason = payload?.ok === false ? str(payload?.reason || payload?.error || 'error') : 'ok'
-      log(reason)
-    } catch { log('ok') }
+      const reason = payload?.ok === false ? str(payload?.reason || 'error') : 'ok'
+      logStepBefore = str(payload?.step_before) || 'none'
+      logStepAfter = str(payload?.step_after) || 'none'
+      log(reason, logStepBefore, logStepAfter)
+    } catch { log('ok', logStepBefore, logStepAfter) }
     return res
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Auto-blog agent failed.'
     const reason = classifyError(err)
-    console.error(`[auto-blog] action=${action} reason=${reason}`)
-    return bad(message, { reason })
+    log(reason, logStepBefore, logStepAfter)
+    return bad(message, { reason, step_before: logStepBefore, step_after: logStepAfter })
   }
 })

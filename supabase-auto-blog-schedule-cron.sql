@@ -5,6 +5,25 @@
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
 
+alter table public.auto_blog_settings add column if not exists start_date text;
+alter table public.auto_blog_settings add column if not exists publish_time text not null default '11:00';
+alter table public.auto_blog_settings add column if not exists lead_hours int not null default 3;
+alter table public.auto_blog_settings add column if not exists interval_days int not null default 1;
+alter table public.auto_blog_settings add column if not exists pattern jsonb not null default '["portfolio","blogger"]'::jsonb;
+alter table public.auto_blog_settings add column if not exists paused boolean not null default false;
+
+insert into public.auto_blog_settings (id)
+values (1)
+on conflict (id) do nothing;
+
+update public.auto_blog_settings
+   set enabled = true,
+       paused = false,
+       publish_time = '11:00',
+       lead_hours = 3,
+       start_date = coalesce(nullif(start_date, ''), to_char((now() at time zone 'Asia/Kolkata')::date, 'YYYY-MM-DD'))
+ where id = 1;
+
 create or replace function public.auto_blog_tick()
 returns void
 language plpgsql
