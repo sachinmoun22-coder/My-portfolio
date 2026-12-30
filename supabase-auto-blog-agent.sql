@@ -17,6 +17,7 @@ alter table public.blog_posts add column if not exists blogger_post_id text;
 alter table public.blog_posts add column if not exists blogger_url text;
 alter table public.blog_posts add column if not exists blogger_synced_at timestamptz;
 alter table public.blog_posts add column if not exists blogger_error text;
+alter table public.blog_posts add column if not exists publish_target text not null default 'portfolio';
 
 -- ---------------------------------------------------------------------------
 -- auto_blog_settings (single row, id = 1) - agent config

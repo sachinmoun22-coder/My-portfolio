@@ -1001,17 +1001,24 @@ function buildImageQueries(state: Json): string[] {
   const fromAi = cleanImageQueries(state.image_queries)
   const fromSingle = cleanImageQueries(state.image_query)
   const hints = categoryHints(state.category)
-  const title = titleKeywords(state.title, state.focus_keyword).slice(0, 2).join(' ')
-  const all = [...fromAi, ...fromSingle, ...hints, ...(title ? [title] : []), ...DEFAULT_IMAGE_QUERIES]
+  const titleWords = titleKeywords(state.title, state.focus_keyword)
+  const title = titleWords.slice(0, 3).join(' ')
+  const focus = titleKeywords('', state.focus_keyword).slice(0, 3).join(' ')
+  const titleHints = [title, focus].filter(Boolean)
+  // Prefer AI-provided + title/focus-derived queries first; category/generic only as fallback.
+  const primary = [...fromAi, ...fromSingle, ...titleHints]
+  const fallback = [...hints, ...DEFAULT_IMAGE_QUERIES]
   const out: string[] = []
   const seen = new Set<string>()
-  for (const q of all) {
+  const push = (q: string) => {
     const clean = str(q).toLowerCase().replace(/\s+/g, ' ').trim()
-    if (!clean || seen.has(clean)) continue
+    if (!clean || seen.has(clean)) return
     seen.add(clean)
     out.push(clean)
-    if (out.length >= 8) break
   }
+  for (const q of primary) { push(q); if (out.length >= 6) break }
+  if (out.length < 3) { for (const q of fallback) { push(q); if (out.length >= 6) break } }
+  else { for (const q of fallback) { push(q); if (out.length >= 8) break } }
   return out.length ? out : DEFAULT_IMAGE_QUERIES.slice(0, 4)
 }
 
@@ -1024,13 +1031,22 @@ function scorePixabayHit(hit: any, title: unknown, focus: unknown): { score: num
   const tags = splitTags(hit?.tags)
   const keywords = titleKeywords(title, focus)
   let score = 0
-  for (const t of tags) if (AI_TECH_TAG_WORDS.has(t)) score += 3
-  for (const kw of keywords) if (tags.includes(kw)) score += 2
+  let keywordHits = 0
+  for (const kw of keywords) {
+    if (tags.includes(kw)) { score += 4; keywordHits += 1 }
+    else if (tags.some((t) => t.includes(kw) || kw.includes(t))) { score += 2; keywordHits += 1 }
+  }
+  // small generic tech bonus, but don't let it dominate topic relevance
+  let techBonus = 0
+  for (const t of tags) if (AI_TECH_TAG_WORDS.has(t)) techBonus += 1
+  score += Math.min(2, techBonus)
   const type = str(hit?.type).toLowerCase()
-  if (type === 'illustration' || type === 'vector' || type === 'vector/svg') score += 1
+  if (type === 'photo' || type === 'illustration' || type === 'vector' || type === 'vector/svg') score += 1
   if (Number(hit?.imageWidth || 0) >= 1280) score += 1
   score += Math.min(1, Math.floor(Number(hit?.likes || 0) / 200))
   score += Math.min(1, Math.floor(Number(hit?.downloads || 0) / 5000))
+  // Penalize completely off-topic generic results when we have topic keywords
+  if (keywords.length > 0 && keywordHits === 0) score -= 2
   return { score, tags }
 }
 
@@ -1157,21 +1173,20 @@ async function findBestPixabayImage(opts: {
     if (passes.some((p) => `${p.category || 'none'}|${p.imageType || 'all'}` === key)) return
     passes.push({ category, imageType, label })
   }
-  // (a) category=computer with image_type per settings (illustration first)
-  for (const t of preferredTypes) pushPass(catA, t, 'a')
-  // (b) category=business (for marketing topics) or science
+  // (a) no category first — topic relevance matters most
+  for (const t of preferredTypes) pushPass(undefined, t, 'a')
+  pushPass(undefined, 'all', 'a')
+  // (b) category hints (secondary)
+  for (const t of preferredTypes) pushPass(catA, t, 'b')
   for (const t of preferredTypes) pushPass(catB, t, 'b')
   for (const t of preferredTypes) pushPass(catC, t, 'b2')
-  // (c) image_type=photo
+  // (c) photo fallback
   pushPass(catA, 'photo', 'c')
   pushPass(catB, 'photo', 'c')
   pushPass(undefined, 'photo', 'c')
-  // (d) no category
-  for (const t of preferredTypes) pushPass(undefined, t, 'd')
-  pushPass(undefined, 'all', 'd')
 
   const queries = opts.queries.length ? opts.queries : DEFAULT_IMAGE_QUERIES.slice(0, 4)
-  const tiers = Array.from(new Set([Math.max(0, minScore), 1, 0]))
+  const tiers = Array.from(new Set([Math.max(0, minScore), 2, 0]))
   for (const tier of tiers) {
     for (const q of queries) {
       for (const pass of passes) {
@@ -1188,6 +1203,10 @@ async function findBestPixabayImage(opts: {
           if (!pick || seenIds.has(pick.id)) continue
           if (disallow.has(String(pick.id))) continue
           if (!opts.allowPeople && hasPeopleTag(pick.tags)) continue
+          // Require at least one topic-keyword match on strict tiers
+          const keywords = titleKeywords(opts.title, opts.focusKeyword)
+          const hasKeyword = keywords.some((kw) => pick.tags.includes(kw) || pick.tags.some((t) => t.includes(kw) || kw.includes(t)))
+          if (tier >= 2 && keywords.length > 0 && !hasKeyword) continue
           if (pick.score < tier) continue
           seenIds.add(pick.id)
           found.push(pick)
@@ -1208,24 +1227,21 @@ async function findBestPixabayImage(opts: {
   return { picks: found, tried, note: found.length ? `Found ${found.length} image candidate(s).` : 'No good image found.' }
 }
 
-function buildCoverAltText(title: unknown, focus: unknown, tags: string[], fallback: unknown = ''): string {
-  const picked = tags.filter((t) => AI_TECH_TAG_WORDS.has(t)).slice(0, 4)
-  const focusWords = titleKeywords('', focus).slice(0, 2)
-  const titleWords = titleKeywords(title, '').slice(0, 2)
-  const words = [...picked, ...focusWords, ...titleWords]
-  const uniq: string[] = []
-  const seen = new Set<string>()
-  for (const w of words) {
-    const clean = str(w).toLowerCase().replace(/[^a-z0-9\s]/g, '').trim()
-    if (!clean || seen.has(clean)) continue
-    seen.add(clean); uniq.push(clean)
-    if (uniq.length >= 10) break
-  }
-  let alt = uniq.join(' ')
-  if (countWords(alt) < 5) alt = `${str(focus || title || 'digital technology').toLowerCase()} illustration`
-  if (countWords(alt) < 5) alt = 'digital technology abstract illustration'
-  if (!alt) alt = str(fallback) || 'digital technology illustration'
-  return clamp(alt, 90)
+function buildCoverAltText(title: unknown, focus: unknown, tags: string[], _fallback: unknown = ''): string {
+  const topic = clamp(str(focus) || str(title), 80).toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()
+  // pick 1-2 descriptive tags that relate to the topic, not generic noise
+  const topicWords = new Set(titleKeywords(title, focus))
+  const descriptive = tags
+    .map((t) => str(t).toLowerCase().replace(/[^a-z0-9\s]/g, '').trim())
+    .filter((t) => t && !topicWords.has(t) && !['image', 'photo', 'picture', 'free', 'pixabay'].includes(t))
+    .slice(0, 2)
+  let alt = topic
+  if (descriptive.length) alt = `${topic} ${descriptive.join(' ')}`
+  // ensure it reads like an image alt, not a keyword dump
+  if (countWords(alt) < 3) alt = `${topic || 'digital technology'} concept illustration`
+  if (countWords(alt) > 14) alt = titleKeywords(title, focus).slice(0, 10).join(' ')
+  alt = alt.replace(/\s+/g, ' ').trim()
+  return clamp(alt, 125)
 }
 
 async function downloadImage(url: string): Promise<{ bytes: Uint8Array; contentType: string }> {
@@ -1364,8 +1380,8 @@ function topicPrompt(category: string, language: string, research: SerpItem[], r
     researchBlock,
     '',
     'Return JSON with this exact shape:',
-    '{"title":"40-65 char SEO title","focus_keyword":"2-5 words","target_reader":"who this is for","image_query":"1-3 English words for stock photo","image_queries":["specific query","broader query","broader query","broadest query"],"research_used":[{"title":"...","snippet":"...","source":"...","link":"...","date":"..."}]}',
-    'Rules: title 40-65 chars. image_query 1-3 English words. image_queries = 4 English search queries from specific to broad describing TECH or AI visuals that fit this exact article (examples: "artificial intelligence", "robot", "neural network", "digital technology", "futuristic technology", "data analytics", "laptop code", "social media marketing"). Never include people words (woman, man, girl, face, portrait, model). research_used must be a subset of the provided research items (empty array if none used). No extra keys.',
+    '{"title":"40-65 char SEO title","focus_keyword":"2-5 words","target_reader":"who this is for","image_query":"2-4 English words for stock photo","image_queries":["topic specific visual","related concept visual","broader category visual","simple broad visual"],"research_used":[{"title":"...","snippet":"...","source":"...","link":"...","date":"..."}]}',
+    'Rules: title 40-65 chars. image_query and image_queries must describe a VISUAL that matches this exact topic (not generic). Use concrete stock-photo friendly terms like "chatbot laptop", "social media phone", "seo analytics dashboard", "email marketing computer". Avoid abstract-only terms. Never include people words (woman, man, girl, face, portrait, model). research_used must be a subset of the provided research items (empty array if none used). No extra keys.',
     extra ? `Extra instructions: ${str(extra).slice(0, 300)}` : '',
   ].filter(Boolean).join('\n')
 }
@@ -1427,8 +1443,8 @@ function seoPrompt(state: Json, fullMarkdown: string): string {
     fullMarkdown.slice(0, 6000),
     '',
     'Return JSON with this exact shape:',
-    '{"slug":"3-6-words","meta_title":"max 60 chars, format: Title | Sachin Moun","meta_description":"140-160 chars","excerpt":"max 200 chars","tags":["lowercase","tags"],"category":"one category name","cover_alt":"5-15 words describing cover image","faq":[{"q":"...","a":"..."},{"q":"...","a":"..."},{"q":"...","a":"..."}],"facts":["fact 1","fact 2"]}',
-    'Rules: 3-6 lowercase tags. slug 3-6 words. FAQ 3-5 items with short honest answers. facts = list any numbers/names/dates mentioned (empty array if none). No invented facts.',
+    '{"slug":"3-6-words","meta_title":"max 60 chars, format: Title | Sachin Moun","meta_description":"140-160 chars","excerpt":"max 200 chars","tags":["lowercase","tags"],"category":"one category name","cover_alt":"describe the image for this topic in 6-12 plain words","faq":[{"q":"...","a":"..."},{"q":"...","a":"..."},{"q":"...","a":"..."}],"facts":["fact 1","fact 2"]}',
+    `Rules: 3-6 lowercase tags. slug 3-6 words. cover_alt must clearly describe a cover image that matches the topic "${str(state.focus_keyword) || str(state.title)}" (example style: "chatbot conversation on laptop screen", not generic "ai technology"). FAQ 3-5 items with short honest answers. facts = list any numbers/names/dates mentioned (empty array if none). No invented facts.`,
   ].join('\n')
 }
 
@@ -1684,7 +1700,7 @@ async function stepSeoFields(run: RunRow, settings: Settings): Promise<StepResul
   const slug = await ensureUniqueSlug(str(data.slug) || str(state.title))
   const tags = cleanTags(data.tags)
   const category = normalizeCategory(data.category || state.category, settings.categories.length ? settings.categories : DEFAULT_CATEGORIES)
-  const coverAlt = clamp(data.cover_alt, 120) || clamp(`${str(state.title)} cover image`, 120)
+  const coverAlt = buildCoverAltText(state.title, state.focus_keyword, [], clamp(data.cover_alt, 125) || `${str(state.title)} cover image`)
   const faq = cleanFaq(data.faq)
   const facts = Array.isArray(data.facts) ? data.facts.map((f: unknown) => clamp(f, 240)).filter(Boolean).slice(0, 30) : []
 
@@ -1742,7 +1758,7 @@ async function stepImage(run: RunRow, settings: Settings): Promise<StepResult> {
   let coverUrl: string | null = null
   let imageCredit: { user: string; pageUrl: string } | null = null
   let coverSourceId: string | null = null
-  let coverAlt = clamp(state.cover_alt, 160) || clamp(`${str(state.title)} cover image`, 120)
+  let coverAlt = buildCoverAltText(state.title, state.focus_keyword, [], state.cover_alt)
   if (image) {
     try {
       coverUrl = await uploadCoverToStorage(str(state.slug) || str(state.title) || 'post', image.imageUrl, image.id)
@@ -1755,6 +1771,7 @@ async function stepImage(run: RunRow, settings: Settings): Promise<StepResult> {
       coverUrl = image.imageUrl
       imageCredit = { user: image.user, pageUrl: image.pageUrl }
       coverSourceId = String(image.id)
+      coverAlt = buildCoverAltText(state.title, state.focus_keyword, image.tags, state.cover_alt)
     }
   }
   if (!coverUrl) {
@@ -2287,16 +2304,30 @@ async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string })
     const post = await sbGetSingle('blog_posts', `select=id,status,published_at,publish_target,blogger_post_id,blogger_is_live,blogger_error,noindex,content_html,title&id=eq.${encodeURIComponent(postId)}`)
     if (!post) { await patchSlot(slot.id, { status: 'failed', message: 'Post not found.' }); results.push({ slot_id: slot.id, ok:false, error:'post not found' }); continue }
 
-    const target = normalizeTarget(post.publish_target || slot.target)
+    // Calendar/slot target is the source of truth for scheduled slots.
+    const target = normalizeTarget(slot.target || post.publish_target || 'portfolio')
     try {
-      // portfolio/both: make sure it's live once time passed
+      // keep post.publish_target in sync with the slot calendar
+      if (str(post.publish_target) !== target) {
+        await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { publish_target: target, updated_at: nowIso() })
+      }
+
+      // portfolio/both: make sure it's live on portfolio once time passed
       if (target === 'portfolio' || target === 'both') {
         const patch: Json = { updated_at: nowIso() }
         const pubAt = str(post.published_at)
         if (!pubAt || new Date(pubAt).getTime() > now) patch.published_at = nowIso()
-        // flip scheduled->published when time passed
         if (str(post.status) === 'scheduled' || str(post.status) === 'draft') patch.status = 'published'
         if (post.noindex !== false) patch.noindex = false
+        if (Object.keys(patch).length > 1) await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, patch)
+      } else {
+        // blogger-only: keep status 'scheduled' + past published_at so RLS hides it
+        // from the portfolio, while blogger-publish's isLivePost check still passes.
+        const patch: Json = { updated_at: nowIso() }
+        const pubAt = str(post.published_at)
+        if (!pubAt || new Date(pubAt).getTime() > now) patch.published_at = nowIso()
+        if (str(post.status) === 'draft' || str(post.status) === 'published') patch.status = 'scheduled'
+        if (post.noindex === true) patch.noindex = false
         if (Object.keys(patch).length > 1) await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, patch)
       }
 
@@ -2345,12 +2376,16 @@ async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string })
         }
       }
 
-      // mark published
-      const finalPatch: Json = { status: 'published', updated_at: nowIso() }
-      if (!str(post.published_at)) finalPatch.published_at = nowIso()
-      if (target === 'blogger') { finalPatch.status = 'published' } // keep row but RLS hides blogger-only from public
-      await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, finalPatch)
-      await patchSlot(slot.id, { status: 'published', post_id: postId, message: bloggerMsg || 'Published on portfolio.' })
+      // mark slot published (respect target)
+      if (target === 'blogger') {
+        // status stays 'scheduled' so RLS keeps blogger-only off the portfolio
+        await patchSlot(slot.id, { status: 'published', post_id: postId, message: bloggerMsg || 'Posted to Blogger.' })
+      } else {
+        const finalPatch: Json = { status: 'published', noindex: false, updated_at: nowIso() }
+        if (!str(post.published_at)) finalPatch.published_at = nowIso()
+        await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, finalPatch)
+        await patchSlot(slot.id, { status: 'published', post_id: postId, message: bloggerMsg || 'Published on portfolio.' })
+      }
       results.push({ slot_id: slot.id, ok:true, target, post_id: postId })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Publish failed'
@@ -2359,7 +2394,11 @@ async function handlePublishDue(auth: { via: 'cron' | 'admin'; email?: string })
     }
   }
 
-  return ok({ published: results.filter(r=>r.ok).length, results })
+  const okResults = results.filter(r => r.ok)
+  const msg = okResults.length
+    ? okResults.map(r => `${r.target === 'blogger' ? 'Blogger' : r.target === 'both' ? 'Portfolio + Blogger' : 'Portfolio'}: ${str(r.slot_id).slice(0, 8)}`).join(', ')
+    : 'No due slots published.'
+  return ok({ published: okResults.length, results, message: msg })
 }
 
 async function finishRunLoop(run: RunRow, settings: Settings, budgetMs = 100000): Promise<{ result: Json; steps: number }> {
@@ -2825,31 +2864,33 @@ async function handleSlotPrepare(body: Json) {
   return await handlePrepare(body)
 }
 
-async function handleSlotApprove(body: Json) {
+async function handleSlotApprove(body: Json, auth?: { via: 'cron' | 'admin'; email?: string }) {
   const id = str((body as any).id)
   if (!id) return bad('Slot id missing.', { reason: 'bad_request' })
   const slot = await getSlot(id)
   if (!slot) return bad('Slot not found.', { reason: 'db_error' })
   const postId = str(slot.post_id)
   if (!postId) return bad('Slot has no post yet.', { reason: 'bad_request' })
-  const post = await sbGetSingle('blog_posts', `select=id,status,published_at,title,noindex,content_html,cover_image_url,content&id=eq.${encodeURIComponent(postId)}`)
+  const post = await sbGetSingle('blog_posts', `select=id,status,published_at,title,noindex,content_html,cover_image_url,content,publish_target&id=eq.${encodeURIComponent(postId)}`)
   if (!post) return bad('Post not found for this slot.', { reason: 'db_error' })
   if (!str(post.title)) return bad('Post title missing.', { reason: 'bad_request' })
   if (!str(post.content_html) && !str((post as any).content)) return bad('Post content missing.', { reason: 'bad_request' })
   const sched = str(slot.scheduled_at)
   const now = Date.now()
   const schedTime = sched ? new Date(sched).getTime() : NaN
-  // Review mode: if slot time is already past (or missing), publish immediately.
   const isPastOrNow = !Number.isFinite(schedTime) || schedTime <= now
   const publishAt = isPastOrNow ? nowIso() : new Date(schedTime).toISOString()
+  const target = normalizeTarget(slot.target || post.publish_target || 'portfolio')
+
+  // Always sync target from slot calendar; then schedule and let publishDue handle
+  // the actual destination (portfolio/blogger/both) so targets are never mixed up.
+  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: publishAt, publish_target: target, updated_at: nowIso(), noindex: false })
+  await patchSlot(id, { status: 'ready', scheduled_at: publishAt, post_id: postId, message: isPastOrNow ? 'Approved. Publishing now...' : `Approved. Scheduled for ${publishAt}.` })
+
   if (isPastOrNow) {
-    await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'published', published_at: publishAt, updated_at: nowIso(), noindex: false })
-    await patchSlot(id, { status: 'published', message: `Approved and published now.`, post_id: postId })
-    return ok({ slot_id: id, post_id: postId, scheduled_at: publishAt, published: true, message: 'Slot approved and published now (past due time).' })
+    return await handlePublishDue(auth || { via: 'admin' })
   }
-  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: publishAt, updated_at: nowIso(), noindex: false })
-  await patchSlot(id, { status: 'ready', message: `Approved. Scheduled for ${publishAt}.`, post_id: postId })
-  return ok({ slot_id: id, post_id: postId, scheduled_at: publishAt, message: 'Slot approved and scheduled.' })
+  return ok({ slot_id: id, post_id: postId, scheduled_at: publishAt, target, message: 'Slot approved and scheduled.' })
 }
 
 async function handleSlotPostNow(body: Json, auth: { via: 'cron' | 'admin'; email?: string }) {
@@ -2859,7 +2900,8 @@ async function handleSlotPostNow(body: Json, auth: { via: 'cron' | 'admin'; emai
   if (!slot) return bad('Slot not found.')
   const postId = await resolveSlotPostId(slot)
   if (!postId) return bad('Slot has no post yet. Prepare it first.')
-  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: nowIso(), updated_at: nowIso() })
+  const target = normalizeTarget(slot.target || 'portfolio')
+  await sbPatch('blog_posts', `id=eq.${encodeURIComponent(postId)}`, { status: 'scheduled', published_at: nowIso(), publish_target: target, updated_at: nowIso(), noindex: false })
   await patchSlot(id, { status: 'ready', scheduled_at: nowIso(), message: 'Post now requested.' })
   return await handlePublishDue(auth)
 }
@@ -2958,7 +3000,7 @@ Deno.serve(async (req: Request) => {
     else if (action === 'skip_past_slots') res = await handleSkipPastSlots()
     else if (action === 'slot_reset' || action === 'reset_stuck') res = await handleResetStuck(body)
     else if (action === 'prepare' || action === 'slot_prepare') res = await handleSlotPrepare(body)
-    else if (action === 'slot_approve') res = await handleSlotApprove(body)
+    else if (action === 'slot_approve') res = await handleSlotApprove(body, auth)
     else if (action === 'slot_post_now') res = await handleSlotPostNow(body, auth)
     else if (action === 'tick') res = await handleTick('tick', auth)
     else if (action === 'run') res = await handleTick('run', auth)
